@@ -4,7 +4,10 @@
   Umbrarum
 </h1>
 
-<p align="center"><strong>Async HTTP and browser automation in Rust</strong></p>
+<p align="center">
+  <strong>Async HTTP requests and browser automation&nbsp;in&nbsp;Rust</strong><br>
+  Native support for <a href="https://github.com/h4ckf0r0day/obscura">Obscura</a> and Chrome
+</p>
 
 <p align="center">
   <a href="#installation"><img alt="Rust 1.88 or newer" src="https://img.shields.io/badge/Rust-1.88%2B-303d4d?style=flat-square&amp;labelColor=161b22"></a>
@@ -16,20 +19,20 @@
   <a href="#quick-start">Quick&nbsp;start</a> ·
   <a href="#installation">Install</a> ·
   <a href="#examples">Examples</a> ·
-  <a href="#browser-engines">Engines</a> ·
-  <a href="#documentation">Docs</a>
+  <a href="#documentation">Docs</a> ·
+  <a href="#test-results">Test&nbsp;results</a>
 </p>
 
-Start with an HTTP request, let **Obscura** or **Chrome** run the page’s
-JavaScript, then continue over HTTP with the updated cookies. Umbrarum’s
-[HTTP client](#http-requests) and [browser API](#browser-automation)
-also work independently.
+Stream HTTP responses, interact with web pages and inspect the requests
+they make. Use the HTTP client and browser independently or together, with
+isolated sessions, [bounded network capture](#network-capture) and
+[explicit cookie handoff](#cookie-handoff).
 
 ## Quick start
 
-Run the [HTTP example](https://github.com/melvinsarabia/Umbrarum/blob/main/examples/http.rs)
-with Rust 1.88 or newer. It streams a response and checks a JSON POST against
-a local server. No browser is required.
+With **Rust 1.88 or newer**, run the [HTTP example](https://github.com/melvinsarabia/Umbrarum/blob/main/examples/http.rs).
+It starts a local server, reads the first chunk of a response and verifies
+a JSON POST. You can run it without a browser.
 
 ```sh
 git clone https://github.com/melvinsarabia/Umbrarum.git
@@ -37,54 +40,12 @@ cd Umbrarum
 cargo run --locked --example http
 ```
 
-### Cookie handoff
-
-The [hybrid example](https://github.com/melvinsarabia/Umbrarum/blob/main/examples/hybrid.rs)
-runs two **HTTP → browser → HTTP** round trips concurrently. Both use the
-same client and browser. Each `HybridSession` gets its own cookie jar,
-browser context and tab.
-
-This test follows one session. The [local server](https://github.com/melvinsarabia/Umbrarum/blob/main/tests/support/mod.rs)
-echoes the cookies it receives, so you can check both transfers.
-
-```rust
-use umbrarum::{HybridSession, Result};
-
-async fn round_trip(session: &HybridSession, origin: &str) -> Result<String> {
-    let catalog = format!("{origin}/catalog");
-    let check = format!("{origin}/scoped/check");
-
-    let seed = session.http().get(format!("{origin}/seed/a")).send().await?;
-    assert!(seed.status().is_success() && seed.cookie_issues().is_empty());
-    drop(seed);
-
-    let sent = session.to_browser(&catalog).await?;
-    assert_eq!(sent.copied, 2);
-
-    let page = session.page();
-    assert_eq!(page.navigate(&catalog).await?.status, Some(200));
-    let seen: String = page
-        .evaluate("fetch('/set-view').then(r => r.text())")
-        .await?;
-    assert!(seen.split("; ").any(|cookie| cookie == "sid=a"));
-
-    let received = session.to_http(&check).await?;
-    assert_eq!(received.copied, 1);
-    session.http().get(&check).send().await?.text().await
-}
-```
-
-Pass the **next request’s URL** to each transfer. Only two of the three
-initial cookies apply to `/catalog`. The page’s fetch sets one new cookie,
-`view=from-page`, with `Path=/scoped`. Transferring to `/scoped/check`
-lets the final request carry both `sid=a` and `view=from-page`.
+To try [browser automation](https://github.com/melvinsarabia/Umbrarum/blob/main/examples/browser.rs), set `OBSCURA` or
+`CHROME` to the absolute path of your browser executable. Umbrarum launches
+it with a temporary profile.
 
 <details>
-<summary>Run with Obscura or Chrome on Linux or Windows</summary>
-
-Set one variable to the absolute path of a trusted browser. Umbrarum starts
-a temporary profile. The examples enable private network access in Obscura
-to reach the local server. That setting also permits other private addresses.
+<summary>Set the browser path on Linux or Windows</summary>
 
 **Linux**
 
@@ -102,38 +63,27 @@ $env:OBSCURA = 'C:\path\to\obscura.exe'
 $env:CHROME = 'C:\Program Files\Google\Chrome\Application\chrome.exe'
 ```
 
-**Run from the repository root**
+The examples allow Obscura to reach the local server. This setting also
+permits access to other private addresses. Use a trusted executable.
+
+</details>
 
 ```sh
-cargo run --locked --example hybrid -- obscura
+cargo run --locked --example browser -- obscura
 # or
-cargo run --locked --example hybrid -- chrome
+cargo run --locked --example browser -- chrome
 ```
+
+The browser fills a form, scrolls three times and checks the resulting rows.
 
 ```text
-Verified two isolated handoffs, captured responses and early stream exits
+Verified 8 rows and 3 captured responses
 ```
-
-</details>
-
-<details>
-<summary>Cookie scope, conflicts and transfer reports</summary>
-
-- `to_browser` and `to_http` apply direct GET rules. For a different method or
-  initiating site, use `transfer` with a `SiteContext`. No transfer navigates a tab.
-- Inspect the report's `copied`, `deleted`, `preserved`, `unchanged` and `excluded`
-  counts. Umbrarum preserves edits made only at the destination. Conflicting
-  edits return `Error::CookieConflict`. Pause concurrent writes during a transfer.
-- To keep an existing cookie jar, call `HybridSession::from_http(http, &browser)`.
-  Headers, bearer tokens, local storage and proxy settings stay where they are.
-- Partitioned cookies never enter the HTTP jar. For new browser cookies on DNS
-  hosts or cookies marked `Secure`, see [browser support](#browser-engines).
-
-</details>
 
 ## Installation
 
-Add Umbrarum and Tokio to your project’s `Cargo.toml`.
+Add Umbrarum and Tokio to your project’s `Cargo.toml`. The Git dependency
+tracks this repository’s `main` branch.
 
 ```toml
 [dependencies]
@@ -141,8 +91,8 @@ umbrarum = { git = "https://github.com/melvinsarabia/Umbrarum.git", branch = "ma
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
-Both features are enabled by default. To build with just one, add the
-corresponding options to the `umbrarum` dependency.
+Both features are enabled by default. To use just one, add the corresponding
+options to the `umbrarum` dependency.
 
 | Mode | Cargo options | Entry point |
 | --- | --- | --- |
@@ -150,15 +100,15 @@ corresponding options to the `umbrarum` dependency.
 | [Browser](#browser-automation) | `default-features = false, features = ["browser"]` | `Browser::builder()` |
 | [Hybrid](#cookie-handoff) | Default | `HybridSession::new(&client, &browser).await?` |
 
-Keep your application’s `Cargo.lock` to pin the Git revision. For a local
+Keep your application’s `Cargo.lock` to pin the revision. For a local
 checkout, replace `git` and `branch` with `path = "../Umbrarum"`.
 
 ## Examples
 
 ### HTTP requests
 
-A `Client` pools connections across sessions. Call `client.session()` to get a
-fresh cookie jar. Cloning an existing session shares its cookies and cancellation.
+Reuse a `Client` to share connections. Call `client.session()` for a fresh
+cookie jar. Cloning a session shares its cookies and cancellation state.
 
 ```rust
 use umbrarum::{Bytes, HttpSession, Result, StatusCode};
@@ -180,16 +130,18 @@ async fn first_chunk(
 }
 ```
 
-The limit counts decoded bytes. A chunk can end mid-document. Use `bytes()`,
-`text()` or `json()` to read the remainder, or drop the response to stop early.
-HTTP error statuses remain available through `status()`. Inspect `retry_after()`
-and `cookie_issues()` before deciding how to proceed.
+The limit applies to the decoded response. A chunk can end mid-document.
+Use `bytes()`, `text()` or `json()` to read the remainder, or drop the
+response to stop early. HTTP error statuses remain available through
+`status()`. Use `retry_after()` and `cookie_issues()` to inspect the server’s
+retry guidance and any rejected cookies.
 
 ### Browser automation
 
-Call `browser.new_context().await?` for an isolated session, then
-`context.new_page().await?` for each tab. Tabs in a context share cookies.
-This function fills the local catalog’s search field and reads the result.
+Call `browser.new_context().await?` for an isolated context, then
+`context.new_page().await?` for a tab. Tabs in the same context share
+cookies. This example fills the [local catalog](https://github.com/melvinsarabia/Umbrarum/blob/main/tests/support/catalog.html)
+search field and reads the result.
 
 ```rust
 use umbrarum::{Error, Page, Result};
@@ -204,22 +156,18 @@ async fn search(page: &Page, url: &str, term: &str) -> Result<String> {
 }
 ```
 
-Locators resolve against the current document. For asynchronous content, use
-`wait_for` with a side-effect-free predicate. Pass dynamic values into trusted
-scripts with `evaluate_with`.
-
-The [browser example](https://github.com/melvinsarabia/Umbrarum/blob/main/examples/browser.rs)
-also verifies eight rows after three scrolls. Set `OBSCURA` or `CHROME` as
-shown in the [quick start](#quick-start), then pass `obscura` or `chrome`.
-
-```sh
-cargo run --locked --example browser -- obscura
-```
+Locators resolve against the current document each time you use them.
+Wait for asynchronous changes with `wait_for` and a side-effect-free
+predicate. Pass values into trusted scripts with `evaluate_with`.
 
 ### Network capture
 
-Subscribe **before** the action that sends the request. Here, one scroll
-triggers a POST. Check the final report even when the page action succeeds.
+Subscribe **before** the action you want to observe. The [browser example](https://github.com/melvinsarabia/Umbrarum/blob/main/examples/browser.rs)
+matches POST requests triggered by scrolling. You can cap the number of
+queued exchanges, the size of each body and the total bytes retained.
+
+<details>
+<summary>Capture one response and check the report</summary>
 
 ```rust
 use umbrarum::{Capture, Error, Method, Page, Result};
@@ -253,40 +201,92 @@ async fn next_batch(page: &Page) -> Result<usize> {
 }
 ```
 
-`capacity` limits queued exchanges, `body_limit` limits one decoded body and
+Check the report even when the page action succeeds. `report.stats` and
+`report.remaining` distinguish drops from unfinished work. An empty body
+differs from a missing one. Without `expected`, the report covers only
+events the engine exposed.
+
 `retained_bytes` covers pending metadata, reserved reads and queued records.
-Budget separately for records your application keeps.
+Budget separately for records you keep. Passive capture never enables
+request interception.
 
-Check `report.stats` and `report.remaining` for dropped or unfinished work.
-An empty response, an unavailable body and a failed request are distinct
-outcomes. Without an expected count, the report covers only events the
-engine exposed. Passive capture never turns on request interception.
+</details>
 
-## Browser engines
+### Cookie handoff
 
-Umbrarum uses the Chrome DevTools Protocol (CDP) to control
-[Obscura](https://github.com/h4ckf0r0day/obscura) and Chrome. Declare the
-capabilities your workflow requires before opening a page.
+Use a `HybridSession` to start over HTTP, run JavaScript in a page and
+continue over HTTP. Pass the **next request’s URL** to `to_browser` or
+`to_http` so only matching cookies move.
+
+The [hybrid example](https://github.com/melvinsarabia/Umbrarum/blob/main/examples/hybrid.rs) runs two isolated sessions
+concurrently on one client and one browser. Set the browser path as in
+the [quick start](#quick-start).
+
+```sh
+cargo run --locked --example hybrid -- obscura
+# or
+cargo run --locked --example hybrid -- chrome
+```
+
+<details>
+<summary>Follow one session from HTTP to the browser and back</summary>
+
+The [local server](https://github.com/melvinsarabia/Umbrarum/blob/main/tests/support/mod.rs) echoes the cookies it
+receives. Only two of the three initial cookies apply to `/catalog`.
 
 ```rust
-use umbrarum::{Browser, Capability, Engine, Result};
+use umbrarum::{HybridSession, Result};
 
-fn main() -> Result<()> {
-    let plan = Browser::builder()
-        .executable(Engine::Obscura, "obscura")
-        .executable(Engine::Chrome, "chrome")
-        .require(Capability::ExactCookieScope)
-        .require(Capability::PostData);
+async fn round_trip(session: &HybridSession, origin: &str) -> Result<String> {
+    let catalog = format!("{origin}/catalog");
+    let check = format!("{origin}/scoped/check");
 
-    assert_eq!(plan.select()?.engine, Engine::Chrome);
-    Ok(())
+    let seed = session.http().get(format!("{origin}/seed/a")).send().await?;
+    assert!(seed.status().is_success() && seed.cookie_issues().is_empty());
+    drop(seed);
+
+    let sent = session.to_browser(&catalog).await?;
+    assert_eq!(sent.copied, 2);
+
+    let page = session.page();
+    assert_eq!(page.navigate(&catalog).await?.status, Some(200));
+    let seen: String = page
+        .evaluate("fetch('/set-view').then(r => r.text())")
+        .await?;
+    assert!(seen.split("; ").any(|cookie| cookie == "sid=a"));
+
+    let received = session.to_http(&check).await?;
+    assert_eq!(received.copied, 1);
+    session.http().get(&check).send().await?.text().await
 }
 ```
 
-`select()` checks the configured profiles without launching a process.
-`plan.connect().await?` starts the selected browser or attaches to a configured
-loopback endpoint. Umbrarum prefers Obscura when both qualify. A pinned engine
-must satisfy every requirement. A failure never triggers an engine switch.
+The page’s fetch sets `view=from-page` with `Path=/scoped`. The final
+request to `/scoped/check` carries both `sid=a` and `view=from-page`.
+
+</details>
+
+<details>
+<summary>Cookie scope, conflicts and transfer reports</summary>
+
+- `to_browser` and `to_http` apply direct GET rules. For a different method or
+  initiating site, use `transfer` with a `SiteContext`. No transfer navigates a tab.
+- Inspect the report's `copied`, `deleted`, `preserved`, `unchanged` and `excluded`
+  counts. Umbrarum preserves edits made only at the destination. Conflicting
+  edits return `Error::CookieConflict`. Pause concurrent writes during a transfer.
+- To keep an existing cookie jar, call `HybridSession::from_http(http, &browser)`.
+  Headers, bearer tokens, local storage and proxy settings stay where they are.
+- Partitioned cookies never enter the HTTP jar. For new browser cookies on DNS
+  hosts or cookies marked `Secure`, see [browser support](#browser-engines).
+
+</details>
+
+## Browser engines
+
+Umbrarum talks directly to Obscura and Chrome over the Chrome DevTools
+Protocol (CDP). Supply a trusted executable or attach to a configured
+loopback endpoint. With both engines available, Umbrarum prefers Obscura
+when it meets your requirements.
 
 | Capability | Obscura 0.3.0 | Obscura + patch | Chrome 159 |
 | --- | --- | --- | --- |
@@ -304,6 +304,31 @@ or Secure cookies. The [optional patch](https://github.com/melvinsarabia/Umbraru
 is built separately on Linux. See the [engine matrix](https://github.com/melvinsarabia/Umbrarum/blob/main/docs/ENGINES.md)
 for tested versions, attachment rules and limits.
 
+<details>
+<summary>Select an engine by capability before opening a page</summary>
+
+```rust
+use umbrarum::{Browser, Capability, Engine, Result};
+
+fn main() -> Result<()> {
+    let plan = Browser::builder()
+        .executable(Engine::Obscura, "obscura")
+        .executable(Engine::Chrome, "chrome")
+        .require(Capability::ExactCookieScope)
+        .require(Capability::PostData);
+
+    assert_eq!(plan.select()?.engine, Engine::Chrome);
+    Ok(())
+}
+```
+
+`select()` checks configured profiles without launching a process.
+`connect().await?` launches or attaches to the selected browser. A pinned
+engine must meet every requirement. A failed operation never triggers
+a switch to another engine.
+
+</details>
+
 ## Documentation
 
 | Guide | What you'll find |
@@ -312,17 +337,17 @@ for tested versions, attachment rules and limits.
 | [Architecture](https://github.com/melvinsarabia/Umbrarum/blob/main/docs/ARCHITECTURE.md) | Connection pools, ownership, cancellation and resource limits |
 | [Benchmarks](https://github.com/melvinsarabia/Umbrarum/blob/main/docs/PERFORMANCE.md) | Throughput, latency, CPU and memory on a local workload |
 | [Reproduce the benchmarks](https://github.com/melvinsarabia/Umbrarum/tree/main/benchmarks) | Workload definitions, commands and validation tools |
-| [Verification](https://github.com/melvinsarabia/Umbrarum/blob/main/docs/VERIFICATION.md) | Windows 11 GNU and Ubuntu 24.04 under WSL2 |
+| [Verification](https://github.com/melvinsarabia/Umbrarum/blob/main/docs/VERIFICATION.md) | Original 1.0.0 qualification on Windows and Linux |
 | [Testing guide](https://github.com/melvinsarabia/Umbrarum/blob/main/docs/ROADMAP.md) | Feature combinations, fixture setup and real-browser tests |
 
-Build the API reference locally and run the browser-free test suite.
+Build the API reference locally.
 
 ```sh
 cargo doc --locked --all-features --no-deps
-cargo test --locked --all-features
 ```
 
-### Running in a service
+<details>
+<summary>Running Umbrarum in a service</summary>
 
 - Reuse compatible clients and browsers. Limit concurrent work and create
   a fresh session for each independent identity.
@@ -337,6 +362,37 @@ cargo test --locked --all-features
   endpoints, headers, URLs, response bodies and script results.
 - Track browser memory separately from the Rust process. A browser can
   retain memory after its contexts close.
+
+</details>
+
+## Test results
+
+Tested on 31 December 2026 against commit [`950b3e9`](https://github.com/melvinsarabia/Umbrarum/commit/950b3e9fb4d7b8e6e18647106451925c8ba2798b)
+with Rust 1.101.0. All checks used local servers and disposable profiles.
+The browser, capture and isolation rows show results **per engine** for
+stock Obscura 0.3.0 and Chrome 159.
+
+| Check | Windows 11 | Ubuntu 24.04 | What the test verified |
+| --- | ---: | ---: | --- |
+| [HTTP requests](https://github.com/melvinsarabia/Umbrarum/blob/950b3e9fb4d7b8e6e18647106451925c8ba2798b/examples/http.rs) | Pass | Pass | Stopped after six bytes, then checked the JSON POST at the server. |
+| [Browser automation](https://github.com/melvinsarabia/Umbrarum/blob/950b3e9fb4d7b8e6e18647106451925c8ba2798b/examples/browser.rs) | 8/8 rows | 8/8 rows | Filled a form and read the rows in order. |
+| [Network capture](https://github.com/melvinsarabia/Umbrarum/blob/950b3e9fb4d7b8e6e18647106451925c8ba2798b/examples/browser.rs) | 3/3 replies | 3/3 replies | Checked the status and JSON body after each scroll. |
+| [Session isolation](https://github.com/melvinsarabia/Umbrarum/blob/950b3e9fb4d7b8e6e18647106451925c8ba2798b/examples/hybrid.rs) | 2/2 sessions | 2/2 sessions | Concurrent HTTP → browser → HTTP flows kept distinct cookies. |
+| [Stream cleanup](https://github.com/melvinsarabia/Umbrarum/blob/950b3e9fb4d7b8e6e18647106451925c8ba2798b/tests/stream_lifecycle.rs) | 16/16 sockets | 16/16 sockets | Closed stalled sockets while the client stayed active. |
+| [Protocol handling](https://github.com/melvinsarabia/Umbrarum/blob/950b3e9fb4d7b8e6e18647106451925c8ba2798b/tests/protocol.rs) | 20/20 cases | 20/20 cases | Handled missing events and disconnects without replaying uncertain actions. |
+
+The browser-free suite passed **60 tests on Windows 11 (GNU)** and
+**59 on Ubuntu 24.04 (WSL2)**. These totals include stream cleanup and
+protocol handling. They exclude 33 opt-in browser tests.
+
+```sh
+cargo test --locked --all-features
+```
+
+Run the [quick start](#quick-start) and [hybrid example](#cookie-handoff)
+to reproduce the browser rows. The [testing guide](https://github.com/melvinsarabia/Umbrarum/blob/main/docs/ROADMAP.md)
+covers the full engine suites and optional extension. On Linux, a forced
+Chrome shutdown can leave a temporary socket directory behind.
 
 ## License
 
