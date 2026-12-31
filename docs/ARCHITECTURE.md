@@ -40,6 +40,15 @@ signal. Windows can need a short interval to unlock profile files after a
 job exits. Profile removal allows up to 500 ms for transient Windows locks.
 An unresolved shutdown or cleanup error is returned by `Browser::close`.
 
+On Linux, Umbrarum gives each Chrome process it launches a private profile.
+Chrome creates its singleton socket under its temporary directory. Keeping
+that directory inside the profile lets Umbrarum remove the socket even
+after forced termination. With an absolute executable path, Chrome runs
+from the profile with `TMPDIR=.` to keep socket names short. Relative paths
+and bare commands retain the caller's working directory for program lookup
+and use the full profile path for `TMPDIR`. The parent environment and
+attached browsers are unchanged.
+
 Keep the runtime alive until close finishes. An abrupt controller exit
 or machine restart can leave a profile on disk. Set a private temporary
 directory for the controller if the environment needs an independent

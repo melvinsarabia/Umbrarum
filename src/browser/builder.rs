@@ -169,6 +169,11 @@ impl Default for BrowserBuilder {
 
 impl BrowserBuilder {
     /// Supply an executable. Setting both permits selection before startup.
+    ///
+    /// On Linux, prefer an absolute Chrome path. Chrome then runs from its
+    /// private profile with a short relative socket name. Relative paths and
+    /// bare commands preserve the caller's working directory for lookup and
+    /// need a short temporary directory for Chrome's Unix socket.
     pub fn executable(mut self, engine: Engine, path: impl AsRef<Path>) -> Self {
         let slot = match engine {
             Engine::Obscura => &mut self.obscura,

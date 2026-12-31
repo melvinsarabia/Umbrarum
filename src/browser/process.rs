@@ -96,10 +96,14 @@ impl Owned {
         token: Option<&str>,
         private: bool,
     ) -> Result<(Command, TempDir)> {
-        let profile = tempfile::Builder::new()
-            .prefix("umbrarum-")
-            .tempdir()
-            .map_err(Error::io("profile creation"))?;
+        let mut directory = tempfile::Builder::new();
+        directory.prefix("umbrarum-");
+        #[cfg(target_os = "linux")]
+        if selection.engine == Engine::Chrome {
+            use std::os::unix::fs::PermissionsExt;
+            directory.permissions(std::fs::Permissions::from_mode(0o700));
+        }
+        let profile = directory.tempdir().map_err(Error::io("profile creation"))?;
         let path = profile.path();
         let mut cmd = Command::new(executable);
         cmd.stdin(Stdio::null())
@@ -142,6 +146,15 @@ impl Owned {
                 }
             }
             Engine::Chrome => {
+                // Chrome puts its singleton socket in TMPDIR. A relative
+                // socket name also avoids Linux's Unix socket path limit.
+                #[cfg(target_os = "linux")]
+                if executable.is_absolute() {
+                    cmd.current_dir(path).env("TMPDIR", ".");
+                } else {
+                    // Preserve relative program and PATH lookup from the caller.
+                    cmd.env("TMPDIR", path);
+                }
                 let mut profile_flag = std::ffi::OsString::from("--user-data-dir=");
                 profile_flag.push(path);
                 cmd.arg(profile_flag).args([

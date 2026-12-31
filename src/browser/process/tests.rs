@@ -19,6 +19,42 @@ fn launch(engine: Engine) -> crate::BrowserBuilder {
 }
 
 #[cfg(target_os = "linux")]
+#[test]
+fn chrome_scratch_stays_private_and_preserves_program_lookup() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let absolute = std::env::current_exe().unwrap();
+    for program in [
+        absolute.as_path(),
+        Path::new("./chrome"),
+        Path::new("chrome"),
+    ] {
+        let selection = Browser::builder()
+            .executable(Engine::Chrome, program)
+            .select()?;
+        let (command, profile) = Owned::prepare(selection, program, None, false)?;
+        let command = command.as_std();
+        let temp = command
+            .get_envs()
+            .find(|(key, _)| *key == "TMPDIR")
+            .and_then(|(_, value)| value)
+            .unwrap();
+
+        assert_eq!(command.get_program(), program);
+        let cwd = command.get_current_dir();
+        if program.is_absolute() {
+            assert!(Path::new(temp).is_relative());
+        } else {
+            assert!(cwd.is_none());
+        }
+        assert_eq!(cwd.unwrap_or(Path::new("")).join(temp), profile.path());
+        let mode = profile.path().metadata().unwrap().permissions().mode();
+        assert_eq!(mode & 0o077, 0);
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
 fn running(pid: u32) -> bool {
     Path::new(&format!("/proc/{pid}")).exists()
 }
@@ -69,7 +105,9 @@ impl Identity {
         while self.profile.exists() || running(self.pid) {
             assert!(
                 Instant::now() < limit,
-                "child or temporary profile survived teardown"
+                "teardown timed out (child present = {}, profile present = {})",
+                running(self.pid),
+                self.profile.exists()
             );
             std::thread::sleep(Duration::from_millis(50));
         }
@@ -127,9 +165,27 @@ fn lifecycle(engine: Engine) -> Result<()> {
         let last_id = Identity::of(&last);
         Ok::<_, Error>((last_id, last))
     })?;
+    // Chrome's singleton socket can live outside the profile. A missing
+    // profile alone does not prove that a forced shutdown removed it.
+    #[cfg(target_os = "linux")]
+    let socket_dir = (engine == Engine::Chrome).then(|| {
+        use std::os::unix::fs::FileTypeExt;
+
+        let link = drop_id.profile.join("SingletonSocket");
+        let socket = drop_id.profile.join(link.read_link().unwrap());
+        assert!(socket.metadata().unwrap().file_type().is_socket());
+        socket.parent().unwrap().to_owned()
+    });
     drop(rt);
     drop(drop_browser);
     drop_id.assert_reaped();
+    #[cfg(target_os = "linux")]
+    if let Some(dir) = socket_dir {
+        assert!(
+            !dir.try_exists().unwrap(),
+            "Chrome socket directory survived forced shutdown"
+        );
+    }
     Ok(())
 }
 
