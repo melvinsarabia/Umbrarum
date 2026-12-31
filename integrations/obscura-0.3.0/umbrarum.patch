@@ -1,0 +1,986 @@
+--- a/crates/obscura-net/src/cookies.rs
++++ b/crates/obscura-net/src/cookies.rs
+@@ -1,3 +1,4 @@
++// Modified for Umbrarum's optional Obscura integration. See the accompanying patch notes.
+ use std::collections::{HashMap, VecDeque};
+ use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
+ use url::Url;
+@@ -28,6 +29,12 @@
+     domain.trim().trim_start_matches('.').to_lowercase()
+ }
+ 
++/// Enable Umbrarum revision 1 for this process at startup.
++pub fn umbrarum_enabled() -> bool {
++    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ENABLED.get_or_init(|| std::env::var("OBSCURA_UMBRARUM_V1").as_deref() == Ok("1"))
++}
++
+ pub struct CookieJar {
+     /// domain -> (name, path) -> entry. RFC 6265 §5.3 identifies a cookie by
+     /// (name, domain, path); the outer map scopes by domain and the inner key
+@@ -38,6 +45,7 @@
+ 
+ #[derive(Clone)]
+ struct CookieStore {
++    rejected_partition: bool,
+     domains: HashMap<String, HashMap<(String, String), CookieEntry>>,
+     order: Option<VecDeque<(u64, String, (String, String))>>,
+     next_expiry: u64,
+@@ -47,7 +55,7 @@
+ 
+ impl Default for CookieStore {
+     fn default() -> Self {
+-        Self { domains: HashMap::new(), order: None, next_expiry: u64::MAX, next_order: 1, count: 0 }
++        Self { rejected_partition: false, domains: HashMap::new(), order: None, next_expiry: u64::MAX, next_order: 1, count: 0 }
+     }
+ }
+ 
+@@ -182,7 +190,20 @@
+         }
+     }
+ 
++    // The jar has no partition-key model. Never turn a partitioned input
++    // into an unpartitioned cookie, including via document.cookie.
++    fn reject_partition(&self, raw: &str) -> bool {
++        let partitioned = raw.split(';').skip(1).any(|attr| {
++            attr.split('=').next().is_some_and(|name| name.trim().eq_ignore_ascii_case("Partitioned"))
++        });
++        if partitioned {
++            self.write_jar().rejected_partition = true;
++        }
++        partitioned
++    }
++
+     pub fn set_cookie(&self, set_cookie_str: &str, url: &Url) {
++        if umbrarum_enabled() && self.reject_partition(set_cookie_str) { return; }
+         let parts: Vec<&str> = set_cookie_str.splitn(2, ';').collect();
+         let name_value = parts[0].trim();
+         let (name, value) = match name_value.split_once('=') {
+@@ -377,6 +398,12 @@
+     }
+ 
+     pub fn get_all_cookies(&self) -> Vec<CookieInfo> {
++        self.scoped_cookies(None).0.into_iter().map(|(cookie, _)| cookie).collect()
++    }
++
++    /// Snapshot live cookies and their actual host-only bits under one lock.
++    /// The second result signals an unrepresentable partition since clear().
++    pub fn scoped_cookies(&self, urls: Option<&[Url]>) -> (Vec<(CookieInfo, bool)>, bool) {
+         let cookies = self.read_jar();
+         let now = std::time::SystemTime::now()
+             .duration_since(std::time::UNIX_EPOCH)
+@@ -388,7 +415,17 @@
+                 if entry.expires.is_some_and(|expires| expires <= now) {
+                     continue;
+                 }
+-                result.push(CookieInfo {
++                if let Some(urls) = urls {
++                    let visible = urls.iter().any(|url| {
++                        let Some(host) = url.host_str() else { return false; };
++                        (host.eq_ignore_ascii_case(&entry.domain) ||
++                            (!entry.host_only && domain_matches(host, &entry.domain)))
++                            && path_matches(url.path(), &entry.path)
++                            && (!entry.secure || is_secure_cookie_context(url))
++                    });
++                    if !visible { continue; }
++                }
++                result.push((CookieInfo {
+                     name: entry.name.clone(),
+                     value: entry.value.clone(),
+                     domain: entry.domain.clone(),
+@@ -397,10 +434,10 @@
+                     http_only: entry.http_only,
+                     same_site: entry.same_site.clone(),
+                     expires: entry.expires.map(|e| e as i64),
+-                });
++                }, entry.host_only));
+             }
+         }
+-        result
++        (result, cookies.rejected_partition)
+     }
+ 
+     pub fn set_cookies_from_cdp(&self, cookies: Vec<CookieInfo>) {
+@@ -534,6 +571,7 @@
+     }
+ 
+     pub fn set_cookie_from_js(&self, cookie_str: &str, url: &Url) {
++        if umbrarum_enabled() && self.reject_partition(cookie_str) { return; }
+         let parts: Vec<&str> = cookie_str.splitn(2, ';').collect();
+         let name_value = parts[0].trim();
+         let (name, value) = match name_value.split_once('=') {
+@@ -2434,3 +2472,42 @@
+         );
+     }
+ }
++
++#[cfg(test)]
++mod umbrarum_tests {
++    use super::*;
++
++    #[test]
++    fn plus_domain_and_path_filtering_preserve_host_scope() {
++        let jar = CookieJar::new();
++        let source = Url::parse("https://one.example.test/nested/inside").unwrap();
++        let sibling = Url::parse("https://two.example.test/nested/inside").unwrap();
++        let outside = Url::parse("https://two.example.test/nestedness").unwrap();
++        jar.set_cookie("only=one; Path=/", &source);
++        jar.set_cookie("shared=both; Path=/nested; Domain=example.test; Secure; HttpOnly", &source);
++        let (all, rejected) = jar.scoped_cookies(None);
++        assert!(!rejected);
++        assert_eq!(all.len(), 2);
++        assert!(all.iter().any(|(c, h)| c.name == "only" && *h));
++        let (matching, _) = jar.scoped_cookies(Some(&[sibling]));
++        assert_eq!(matching.len(), 1);
++        assert!(!matching[0].1);
++        assert!(matching[0].0.secure && matching[0].0.http_only);
++        assert!(jar.scoped_cookies(Some(&[outside])).0.is_empty());
++    }
++
++    #[test]
++    fn rejected_scope_is_context_local_and_clears_with_the_jar() {
++        let jar = CookieJar::new();
++        let other = CookieJar::new();
++        assert!(!jar.reject_partition("Partitioned=name; Path=/"));
++        assert!(!jar.reject_partition("value=Partitioned; Path=/Partitioned"));
++        assert!(jar.reject_partition("part=one; PARTitionED ; Secure"));
++        assert!(jar.scoped_cookies(None).1);
++        assert!(!other.scoped_cookies(None).1);
++        other.copy_from(&jar);
++        assert!(other.scoped_cookies(None).1);
++        other.clear();
++        assert!(!other.scoped_cookies(None).1);
++    }
++}
+--- a/crates/obscura-cdp/src/domains/network.rs
++++ b/crates/obscura-cdp/src/domains/network.rs
+@@ -1,3 +1,4 @@
++// Modified for Umbrarum's optional Obscura integration. See the accompanying patch notes.
+ use std::sync::Arc;
+ 
+ use serde_json::{json, Value};
+@@ -24,12 +25,55 @@
+         .unwrap_or(&ctx.default_context.cookie_jar)
+ }
+ 
++pub(crate) fn add_post_data(request: &mut Value, body: &[u8]) {
++    use base64::{Engine as _, engine::general_purpose::STANDARD};
++    request["hasPostData"] = json!(true);
++    request["postDataEntries"] = json!([{"bytes": STANDARD.encode(body)}]);
++    if let Ok(text) = std::str::from_utf8(body) {
++        request["postData"] = json!(text);
++    }
++}
++
++pub(crate) fn cookie_snapshot(jar: &CookieJar, urls: Option<&Value>) -> Result<Value, String> {
++    if !obscura_net::cookies::umbrarum_enabled() {
++        let records: Vec<_> = jar.get_all_cookies().iter().map(cookie_info_to_cdp_json).collect();
++        return Ok(json!({"cookies": records}));
++    }
++    let urls = urls.map(|urls| {
++        urls.as_array().ok_or("invalid cookie URLs")?.iter()
++            .map(|url| url::Url::parse(url.as_str().ok_or("invalid cookie URL")?)
++                .map_err(|_| "invalid cookie URL"))
++            .collect::<Result<Vec<_>, _>>()
++    }).transpose()?;
++    let (cookies, rejected) = jar.scoped_cookies(urls.as_deref());
++    let records: Vec<_> = cookies.iter().map(|(cookie, host_only)| {
++        let mut out = cookie_info_to_cdp_json(cookie);
++        if !host_only { out["domain"] = json!(format!(".{}", cookie.domain)); }
++        out["hostOnly"] = json!(host_only);
++        out["partitioned"] = json!(false);
++        out
++    }).collect();
++    Ok(json!({"cookies": records, "umbrarumRejectedPartition": rejected}))
++}
++
++pub(crate) fn validate_partition(method: &str, params: &Value) -> Result<(), String> {
++    if !obscura_net::cookies::umbrarum_enabled() { return Ok(()); }
++    if !matches!(method, "setCookies" | "setCookie" | "deleteCookies") { return Ok(()); }
++    let partitioned = |c: &Value| !c["partitionKey"].is_null() ||
++        c["partitionKeyOpaque"] == true || c["partitioned"] == true;
++    if partitioned(params) || params["cookies"].as_array().is_some_and(|v| v.iter().any(partitioned)) {
++        return Err("partitioned cookies are unsupported".into());
++    }
++    Ok(())
++}
++
+ pub async fn handle(
+     method: &str,
+     params: &Value,
+     ctx: &mut CdpContext,
+     session_id: &Option<String>,
+ ) -> Result<Value, String> {
++    validate_partition(method, params)?;
+     match method {
+         "enable" => Ok(json!({})),
+         "disable" => {
+@@ -63,9 +107,8 @@
+             Ok(json!({}))
+         }
+         "getCookies" | "getAllCookies" => {
+-            let cookies = cookie_jar_for(ctx, session_id).get_all_cookies();
+-            let cdp_cookies: Vec<Value> = cookies.iter().map(cookie_info_to_cdp_json).collect();
+-            Ok(json!({ "cookies": cdp_cookies }))
++            let urls = if method == "getCookies" { params.get("urls") } else { None };
++            cookie_snapshot(cookie_jar_for(ctx, session_id), urls)
+         }
+         "setCookie" => {
+             let cookie = parse_cdp_cookie(params)
+@@ -121,6 +164,14 @@
+                 }
+             }
+             Ok(json!({}))
++        }
++        "getRequestPostData" if obscura_js::ops::umbrarum_enabled() => {
++            let id = params["requestId"].as_str().ok_or("missing request id")?;
++            let data = ctx.get_session_page(session_id).and_then(|p| p.js.as_ref())
++                .and_then(|js| js.observed_request(id))
++                .and_then(|r| r.post_data).ok_or("POST data unavailable")?;
++            let text = std::str::from_utf8(&data).map_err(|_| "POST data is not text")?;
++            Ok(json!({"postData":text}))
+         }
+         "getResponseBody" => {
+             let request_id = params
+@@ -433,3 +484,28 @@
+         "priority": "Medium",
+     })
+ }
++
++#[cfg(test)]
++mod umbrarum_tests {
++    use super::*;
++
++    #[test]
++    fn binary_posts_have_no_lossy_text_projection() {
++        let mut request = json!({});
++        add_post_data(&mut request, &[0, 255, 128]);
++        assert_eq!(request["postDataEntries"][0]["bytes"], "AP+A");
++        assert!(request.get("postData").is_none());
++        assert_eq!(request["hasPostData"], true);
++    }
++
++    #[test]
++    fn batch_partition_keys_and_opaque_keys_have_consistent_validation() {
++        let enabled = obscura_net::cookies::umbrarum_enabled();
++        for input in [json!({"partitionKey":{}}), json!({"partitionKeyOpaque":true}),
++                      json!({"partitioned":true})] {
++            assert_eq!(validate_partition("deleteCookies", &input).is_err(), enabled);
++            assert_eq!(validate_partition("setCookies", &json!({"cookies":[{},input]})).is_err(), enabled);
++        }
++        assert!(validate_partition("setCookies", &json!({"cookies":[{}]})).is_ok());
++    }
++}
+--- a/crates/obscura-cdp/src/domains/storage.rs
++++ b/crates/obscura-cdp/src/domains/storage.rs
+@@ -1,8 +1,9 @@
++// Modified for Umbrarum's optional Obscura integration. See the accompanying patch notes.
+ use serde_json::{json, Value};
+ 
+ use crate::cookie_params::{parse_cdp_cookie, parse_delete_cookies_params};
+ use crate::dispatch::CdpContext;
+-use crate::domains::network::cookie_info_to_cdp_json;
++use crate::domains::network::{cookie_snapshot, validate_partition};
+ 
+ fn cookie_jar_for(
+     ctx: &CdpContext,
+@@ -27,12 +28,9 @@
+     ctx: &mut CdpContext,
+     session_id: &Option<String>,
+ ) -> Result<Value, String> {
++    validate_partition(method, params)?;
+     match method {
+-        "getCookies" => {
+-            let cookies = cookie_jar_for(ctx, params, session_id)?.get_all_cookies();
+-            let cdp_cookies: Vec<Value> = cookies.iter().map(cookie_info_to_cdp_json).collect();
+-            Ok(json!({ "cookies": cdp_cookies }))
+-        }
++        "getCookies" => cookie_snapshot(cookie_jar_for(ctx, params, session_id)?.as_ref(), None),
+         "setCookies" => {
+             if let Some(cookies) = params.get("cookies").and_then(|v| v.as_array()) {
+                 let parsed: Vec<_> = cookies.iter().filter_map(parse_cdp_cookie).collect();
+--- a/crates/obscura-js/src/ops.rs
++++ b/crates/obscura-js/src/ops.rs
+@@ -1,3 +1,4 @@
++// Modified for Umbrarum's optional Obscura integration. See the accompanying patch notes.
+ use std::cell::{Cell, RefCell};
+ use std::collections::{HashMap, HashSet, VecDeque};
+ use std::rc::Rc;
+@@ -64,7 +65,53 @@
+     },
+ }
+ 
++pub use obscura_net::cookies::umbrarum_enabled;
++
++#[derive(Clone)]
++pub struct ObservedRequest {
++    pub url: String,
++    pub method: String,
++    pub headers_json: Option<String>,
++    pub post_data: Option<Arc<[u8]>>,
++    pub has_post_data: bool,
++    pub(crate) pending_start: Option<String>,
++    pub timestamp: f64,
++}
++
++impl ObservedRequest {
++    fn size(&self) -> usize {
++        self.url.len() + self.method.len() + self.headers_json.as_ref().map_or(0, String::len)
++            + self.post_data.as_deref().map_or(0, <[u8]>::len)
++    }
++}
++
++#[derive(Default)]
++pub(crate) struct RequestHistory {
++    pub(crate) items: VecDeque<(String, ObservedRequest)>,
++    pub(crate) sent: HashSet<String>,
++    pub(crate) wake: Option<Arc<tokio::sync::Notify>>,
++    bytes: usize,
++}
++
++impl RequestHistory {
++    fn remember(&mut self, id: &str, request: ObservedRequest) {
++        const BUDGET: usize = 4 << 20;
++        let bytes = id.len() + request.size();
++        if bytes > BUDGET { return; }
++        while self.items.len() >= 64 || self.bytes + bytes > BUDGET {
++            let Some((old, data)) = self.items.pop_front() else { return; };
++            self.bytes -= old.len() + data.size();
++        }
++        if request.pending_start.is_some() {
++            if let Some(wake) = &self.wake { wake.notify_one(); }
++        }
++        self.items.push_back((id.to_owned(), request));
++        self.bytes += bytes;
++    }
++}
++
+ pub struct InterceptedRequest {
++    pub post_data: Option<Arc<[u8]>>,
+     pub request_id: String,
+     pub page_id: String,
+     pub url: String,
+@@ -607,6 +654,7 @@
+     pub runtime_exception_counter: u64,
+     pub network_response_bodies: HashMap<String, CachedNetworkResponseBody>,
+     pub network_response_body_order: VecDeque<String>,
++    pub(crate) request_history: RequestHistory,
+     // Absolute URLs requested via JS fetch() / XHR (op_fetch_url), in request
+     // order. Surfaced by `--dump assets` so resources pulled in by script, not
+     // just static DOM attributes, are listed (issue #301).
+@@ -953,6 +1001,7 @@
+             runtime_exception_counter: 0,
+             network_response_bodies: HashMap::new(),
+             network_response_body_order: VecDeque::new(),
++            request_history: RequestHistory::default(),
+             fetched_urls: Vec::new(),
+             js_network_events: Vec::new(),
+             pending_frames: Vec::new(),
+@@ -2390,7 +2439,7 @@
+             let request_id = format!("render-{}", NEXT_RENDER_REQUEST.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+             let kind = if request.resource_type == ResourceType::Font { "Font" } else { "Image" };
+             let (resolver, resolution) = tokio::sync::oneshot::channel();
+-            if interception.tx.send(InterceptedRequest { request_id: request_id.clone(), page_id: interception.page_id.clone(),
++            if interception.tx.send(InterceptedRequest { post_data: None, request_id: request_id.clone(), page_id: interception.page_id.clone(),
+                 url: url.to_string(), method: method.clone(), headers: request_headers,
+                 resource_type: kind.into(), resolver }).is_ok() {
+                 event = Some(JsNetworkEvent { request_id, intercepted: true, url: url.to_string(), method: method.clone(),
+@@ -5318,6 +5367,7 @@
+     }
+     let (resolve_tx, resolve_rx) = tokio::sync::oneshot::channel();
+     let intercepted = InterceptedRequest {
++        post_data: None,
+         request_id: request_id.to_string(),
+         page_id: page_id.to_string(),
+         url: next_url.to_string(),
+@@ -5657,6 +5707,20 @@
+     }
+     page_in_flight.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+     let _page_in_flight = PageInFlightGuard(page_in_flight);
++    let observed_post = if umbrarum_enabled() && !internal_load && url.len() <= 65536 && method.len() <= 64 {
++        let post_data: Option<Arc<[u8]>> = (!body.is_empty() && body.len() <= 1 << 20)
++            .then(|| Arc::from(body.as_slice()));
++        let record = ObservedRequest {
++            url: url.clone(), method: method.clone(), post_data: post_data.clone(),
++            has_post_data: !body.is_empty(),
++            pending_start: intercept_tx.is_none().then(|| resource_type_name.to_string()),
++            timestamp: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
++                .unwrap_or_default().as_secs_f64(),
++            headers_json: (headers_json.len() <= 65536).then(|| headers_json.clone()),
++        };
++        state.borrow().borrow::<SharedState>().borrow_mut().request_history.remember(&request_id, record);
++        post_data
++    } else { None };
+     let mut network_guard = FetchNetworkGuard {
+         state: Rc::downgrade(state.borrow().borrow::<SharedState>()),
+         event: Some(JsNetworkEvent {
+@@ -5682,6 +5746,7 @@
+             serde_json::from_str(&headers_json).unwrap_or_default();
+         let (resolve_tx, resolve_rx) = tokio::sync::oneshot::channel();
+         let intercepted = InterceptedRequest {
++            post_data: observed_post,
+             request_id: request_id.clone(),
+             page_id: page_id.clone(),
+             url: url.clone(),
+@@ -12709,3 +12774,29 @@
+     let (x, y) = clamp_scroll_offset_for_geometry(&mut gs, (x as f32, y as f32));
+     format!("{{\"x\":{},\"y\":{}}}", x, y)
+ }
++
++#[cfg(test)]
++mod umbrarum_tests {
++    use super::*;
++
++    fn request(len: usize) -> ObservedRequest {
++        ObservedRequest {
++            url: "https://example.test/".into(), method: "POST".into(),
++            headers_json: None, has_post_data: true,
++            post_data: Some(Arc::from(vec![0; len])), pending_start: None, timestamp: 0.0,
++        }
++    }
++
++    #[test]
++    fn request_history_honors_count_and_total_payload() {
++        let mut history = RequestHistory::default();
++        for n in 0..100 { history.remember(&n.to_string(), request(1)); }
++        assert_eq!(history.items.len(), 64);
++        assert_eq!(history.items.front().unwrap().0, "36");
++        for n in 100..104 { history.remember(&n.to_string(), request(1 << 20)); }
++        assert_eq!(history.items.len(), 3);
++        assert_eq!(history.items.front().unwrap().0, "101");
++        assert!(history.bytes <= 4 << 20);
++        assert_eq!(history.bytes, history.items.iter().map(|(id, r)| id.len() + r.size()).sum::<usize>());
++    }
++}
+--- a/crates/obscura-browser/src/page.rs
++++ b/crates/obscura-browser/src/page.rs
+@@ -1,3 +1,4 @@
++// Modified for Umbrarum's optional Obscura integration. See the accompanying patch notes.
+ use std::sync::Arc;
+ 
+ use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+@@ -340,6 +341,7 @@
+     /// to the entry instead of appending a new one.
+     pending_history_traversal: std::sync::Mutex<Option<usize>>,
+     pub network_events: Vec<NetworkEvent>,
++    pub document_redirects: Option<(String, Vec<obscura_net::DocumentRedirect>)>,
+     // CDP loader IDs and internal request IDs can name the same payload.
+     // Share bytes but retain a separate lifetime for each cache entry.
+     response_bodies: std::collections::HashMap<String, Arc<CachedNetworkResponseBody>>,
+@@ -1518,6 +1520,7 @@
+             document_history_start: 0,
+             pending_history_traversal: std::sync::Mutex::new(None),
+             network_events: Vec::new(),
++            document_redirects: None,
+             response_bodies: std::collections::HashMap::new(),
+             response_body_order: std::collections::VecDeque::new(),
+             network_event_counter: 0,
+@@ -2236,7 +2239,7 @@
+             request_headers.insert("Content-Type".into(), content_type.into());
+         }
+         let (resolver, resolution) = tokio::sync::oneshot::channel();
+-        let request = InterceptedRequest {request_id: format!("{}.{}", self.id, self.network_event_counter + 1),
++        let request = InterceptedRequest { post_data: None, request_id: format!("{}.{}", self.id, self.network_event_counter + 1),
+             page_id: self.id.clone(), url: url.to_string(), method: method.into(), headers: request_headers.clone(),
+             resource_type: "Document".into(), resolver};
+         if tx.send(request).is_err() { return Ok(None); }
+@@ -2304,7 +2307,7 @@
+         let headers = self.http_client.extra_headers.read().await.clone();
+         let (resolver, resolution) = tokio::sync::oneshot::channel();
+         let tx = self.intercept_tx.as_ref().ok_or_else(|| ObscuraNetError::Network("net::ERR_ABORTED".into()))?;
+-        tx.send(InterceptedRequest { request_id: request_id.into(), page_id: self.id.clone(),
++        tx.send(InterceptedRequest { post_data: None, request_id: request_id.into(), page_id: self.id.clone(),
+             url: url.to_string(), method: "GET".into(), headers: headers.clone(),
+             resource_type: "Script".into(), resolver })
+             .map_err(|_| ObscuraNetError::Network("net::ERR_ABORTED".into()))?;
+@@ -4042,6 +4045,7 @@
+     ) -> Result<(), PageError> {
+         self.navigation_blocked = false;
+         let timeout = self.navigation_timeout();
++        self.document_redirects = None;
+         let progress = DocumentProgress::default();
+         let outcome = tokio::time::timeout(timeout,
+             self.navigate_with_wait_post_inner(url, wait, method, body, content_type, referrer, initiator, &progress)).await;
+@@ -4699,6 +4703,11 @@
+             CachedNetworkResponseBody::raw(&response.body, response.content_type())
+         });
+ 
++        if obscura_net::cookies::umbrarum_enabled() {
++            let chain = progress.take_redirects();
++            self.document_redirects = self.network_events.last().filter(|_| !chain.is_empty())
++                .map(|event| (event.request_id.clone(), chain));
++        }
+         if was_intercepted {
+             if let Some(event) = self.network_events.last_mut() { event.intercepted = true; }
+         }
+--- a/crates/obscura-cdp/src/server.rs
++++ b/crates/obscura-cdp/src/server.rs
+@@ -1,3 +1,4 @@
++// Modified for Umbrarum's optional Obscura integration. See the accompanying patch notes.
+ use std::collections::{HashMap, HashSet};
+ use std::io::Write;
+ use std::net::SocketAddr;
+@@ -1498,8 +1499,15 @@
+     let mut runtime_pump_error_streak = 0_u8;
+     let mut idle_pages = HashSet::new();
+     let mut pending_runtime = Vec::<PendingRuntimeReply>::new();
++    let request_wake = std::sync::Arc::new(tokio::sync::Notify::new());
++    let observe_requests = obscura_js::ops::umbrarum_enabled();
+ 
+     loop {
++        if observe_requests {
++            for runtime in ctx.pages.iter().filter_map(|page| page.js.as_ref()) {
++                runtime.observe_starts(&request_wake);
++            }
++        }
+         let mut index = 0;
+         while index < pending_runtime.len() {
+             if !pending_runtime[index].evaluation.ready(&mut ctx) { index += 1; continue; }
+@@ -1544,6 +1552,11 @@
+                         None => std::future::pending().await,
+                     }
+                 } => None,
++                _ = request_wake.notified(), if observe_requests => {
++                    crate::domains::page::emit_observed_starts(&mut ctx);
++                    forward_pending_events(&mut ctx, connection_reply_tx.as_ref());
++                    None
++                },
+                 pump_result = pump_live_page_event_loop(&mut ctx, &mut idle_pages), if runtime_pump_armed => {
+                     match pump_result {
+                         Ok(reached_idle) => {
+@@ -1892,13 +1905,16 @@
+         .duration_since(std::time::UNIX_EPOCH)
+         .unwrap_or_default()
+         .as_secs_f64();
+-    let request = json!({
++    let mut request = json!({
+         "url": intercepted.url,
+         "method": intercepted.method,
+         "headers": intercepted.headers,
+         "initialPriority": "High",
+         "referrerPolicy": "strict-origin-when-cross-origin",
+     });
++    if let Some(body) = intercepted.post_data.as_deref() {
++        crate::domains::network::add_post_data(&mut request, body);
++    }
+     let request_will_be_sent = json!({
+         "method": "Network.requestWillBeSent",
+         "params": {
+@@ -3316,6 +3332,7 @@
+         ctx.sessions.insert("unrelated".into(), other);
+         let (resolver, _resolution) = tokio::sync::oneshot::channel();
+         let intercepted = obscura_js::ops::InterceptedRequest {
++            post_data: None,
+             request_id: "fetch-1".into(), page_id: page.clone(), url: "https://example.test/data".into(),
+             method: "GET".into(), headers: Default::default(), resource_type: "Fetch".into(), resolver,
+         };
+@@ -3351,6 +3368,7 @@
+             (&other, other_id.as_str(), ""), (&navigating, "fetch-iframe", "")] {
+             let (resolver, _resolution) = tokio::sync::oneshot::channel();
+             let intercepted = obscura_js::ops::InterceptedRequest {
++                post_data: None,
+                 request_id: request_id.into(), page_id: page.clone(), url: "http://example.test/".into(),
+                 method: "GET".into(), headers: Default::default(), resource_type: "Document".into(), resolver,
+             };
+@@ -3385,6 +3403,7 @@
+         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+         let mut paused = HashMap::new();
+         super::emit_intercepted_request(obscura_js::ops::InterceptedRequest {
++            post_data: None,
+             request_id: "fetch-guard".into(), page_id: page.clone(), url: "https://example.test/script.js".into(),
+             method: "GET".into(), headers: Default::default(), resource_type: "Script".into(), resolver,
+         }, &ctx, Some((&page, "frame", Some("driver".into()))), &tx, &mut paused);
+@@ -3422,6 +3441,7 @@
+         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+         let mut paused = HashMap::new();
+         super::emit_intercepted_request(obscura_js::ops::InterceptedRequest {
++            post_data: None,
+             request_id: "fetch-overrides".into(), page_id: page.clone(), url: "https://example.test/original".into(),
+             method: "GET".into(), headers: Default::default(), resource_type: "Fetch".into(), resolver,
+         }, &ctx, Some((&page, "frame", Some("driver".into()))), &tx, &mut paused);
+@@ -3483,6 +3503,7 @@
+         ] {
+             let (resolver, mut resolution) = tokio::sync::oneshot::channel();
+             super::emit_intercepted_request(obscura_js::ops::InterceptedRequest {
++                post_data: None,
+                 request_id: id.into(), page_id: page.clone(), url: url.into(), method: "GET".into(),
+                 headers: Default::default(), resource_type: kind.into(), resolver,
+             }, &ctx, Some((&page, "frame", Some("driver".into()))), &tx, &mut paused);
+@@ -5220,6 +5241,7 @@
+             let started = tokio::time::Instant::now();
+             let (resolution_tx, resolution_rx) = tokio::sync::oneshot::channel();
+             intercept_tx.send(InterceptedRequest {
++                post_data: None,
+                 page_id: page_id.clone(),
+                 request_id: "pending-test".into(), url: format!("http://{address}/pending"),
+                 method: "GET".into(), headers: HashMap::new(), resource_type: "Fetch".into(),
+--- a/crates/obscura-js/src/runtime.rs
++++ b/crates/obscura-js/src/runtime.rs
+@@ -1,3 +1,4 @@
++// Modified for Umbrarum's optional Obscura integration. See the accompanying patch notes.
+ use std::cell::RefCell;
+ use std::collections::HashMap;
+ use std::future::Future;
+@@ -1894,6 +1895,45 @@
+         crate::ops::record_uncaught_exception(&mut self.state.borrow_mut(), error, fallback_url);
+     }
+ 
++    pub fn observe_starts(&self, wake: &std::sync::Arc<tokio::sync::Notify>) {
++        if let Ok(mut state) = self.state.try_borrow_mut() {
++            let history = &mut state.request_history;
++            if history.wake.as_ref().is_none_or(|prev| !std::sync::Arc::ptr_eq(prev, wake)) {
++                history.wake = Some(wake.clone());
++            }
++        }
++    }
++
++    // The wakeup is coalesced. The bounded history remains the only payload
++    // queue. If full, ordinary completion still reports the request once.
++    pub fn take_observed_starts(&self) -> Vec<(String, String, crate::ops::ObservedRequest)> {
++        let mut ready = Vec::new();
++        let Ok(mut state) = self.state.try_borrow_mut() else { return ready; };
++        let history = &mut state.request_history;
++        for (id, item) in &mut history.items {
++            if history.sent.len() >= 64 { break; }
++            if let Some(kind) = item.pending_start.take() {
++                history.sent.insert(id.clone());
++                ready.push((id.clone(), kind, item.clone()));
++            }
++        }
++        ready
++    }
++
++    pub fn take_start_sent(&self, id: &str) -> bool {
++        let Ok(mut state) = self.state.try_borrow_mut() else { return false; };
++        let history = &mut state.request_history;
++        if let Some((_, item)) = history.items.iter_mut().rev().find(|(key, _)| key == id) {
++            item.pending_start = None;
++        }
++        history.sent.remove(id)
++    }
++
++    pub fn observed_request(&self, id: &str) -> Option<crate::ops::ObservedRequest> {
++        self.state.try_borrow().ok()?.request_history.items.iter().rev()
++            .find(|(key, _)| key == id).map(|(_, info)| info.clone())
++    }
++
+     pub fn get_network_response_body(&self, request_id: &str) -> Option<StoredNetworkResponseBody> {
+         self.state
+             .borrow()
+@@ -1933,6 +1973,7 @@
+         let mut state = self.state.borrow_mut();
+         state.network_response_bodies.clear();
+         state.network_response_body_order.clear();
++        state.request_history = Default::default();
+     }
+ 
+     /// Wire up the interception channel without enabling interception.
+--- a/crates/obscura-cdp/src/domains/browser.rs
++++ b/crates/obscura-cdp/src/domains/browser.rs
+@@ -1,3 +1,4 @@
++// Modified for Umbrarum's optional Obscura integration. See the accompanying patch notes.
+ use serde_json::{json, Value};
+ 
+ pub(crate) fn user_agent(context: &obscura_browser::BrowserContext) -> &str {
+@@ -17,6 +18,7 @@
+ pub(crate) fn version(user_agent: &str) -> Value {
+     json!({
+         "protocolVersion": "1.3",
++        "umbrarumProtocol": if obscura_js::ops::umbrarum_enabled() { 1 } else { 0 },
+         "product": product(user_agent),
+         "revision": "@0000000000000000000000000000000000000000",
+         "userAgent": user_agent,
+--- a/crates/obscura-cdp/src/domains/page.rs
++++ b/crates/obscura-cdp/src/domains/page.rs
+@@ -1,3 +1,4 @@
++// Modified for Umbrarum's optional Obscura integration. See the accompanying patch notes.
+ use obscura_browser::lifecycle::WaitUntil;
+ use serde_json::{json, Value};
+ 
+@@ -878,6 +879,53 @@
+     }
+ }
+ 
++// Passive only. Never use a Fetch pause or wait for client input.
++pub(crate) fn emit_observed_starts(ctx: &mut CdpContext) {
++    for page in &ctx.pages {
++        let Some(js) = &page.js else { continue; };
++        let sessions: Vec<_> = ctx.sessions.iter().filter(|(_, id)| **id == page.id)
++            .map(|(session, _)| session.clone()).collect();
++        if sessions.is_empty() { continue; }
++        for (id, kind, data) in js.take_observed_starts() {
++            let mut request = json!({"url":data.url, "method":data.method,
++                "headers":data.headers_json.as_deref().and_then(|s|serde_json::from_str::<Value>(s).ok()),
++                "hasPostData":data.has_post_data});
++            if let Some(body) = data.post_data {
++                super::network::add_post_data(&mut request, &body);
++            }
++            for session in &sessions {
++                ctx.pending_events.push(CdpEvent {
++                    method: "Network.requestWillBeSent".into(),
++                    params: json!({"requestId":id, "frameId":page.frame_id,
++                        "loaderId":ctx.current_loader_ids.get(&page.id).map_or("", String::as_str),
++                        "documentURL":page.url_string(), "request":request, "type":kind,
++                        "initiator":{"type":"script"}, "timestamp":data.timestamp, "wallTime":data.timestamp}),
++                    session_id: Some(session.clone()),
++                });
++            }
++        }
++    }
++}
++
++fn observed_request(ctx: &CdpContext, page_id: &str, event: &obscura_browser::NetworkEvent) -> Value {
++    let mut request = json!({"url":event.url, "method":event.method, "headers":event.headers});
++    let metadata = ctx.pages.iter().find(|p| p.id == page_id).and_then(|p| p.js.as_ref())
++        .and_then(|js| js.observed_request(&event.request_id));
++    if let Some(data) = metadata {
++        // A redirect or a rewritten request must not inherit the first hop's data.
++        if data.url == event.url && data.method == event.method {
++            if let Some(fields) = data.headers_json {
++                request["headers"] = serde_json::from_str(&fields).unwrap_or(Value::Null);
++            }
++            request["hasPostData"] = json!(data.has_post_data);
++            if let Some(body) = data.post_data {
++                super::network::add_post_data(&mut request, &body);
++            }
++        }
++    }
++    request
++}
++
+ /// Emit the post-navigation event stream into `ctx.pending_events`. Shared
+ /// by both the in-process `do_navigate` path and the spawned path in
+ /// `server::process_navigation`, so the recent goto-returns-Response /
+@@ -934,12 +982,28 @@
+     if let Some(idx) = nav_idx {
+         let net_event = &network_events[idx];
+         let rid = &nav_request_ids[idx];
+-        if !net_event.intercepted {
+-        ctx.pending_events.push(CdpEvent {
+-            method: "Network.requestWillBeSent".into(),
+-            params: json!({"requestId": rid, "loaderId": loader_id, "documentURL": page_url, "request": {"url": net_event.url, "method": net_event.method, "headers": net_event.headers}, "timestamp": net_event.timestamp, "wallTime": net_event.timestamp, "initiator": {"type": "other"}, "type": net_event.resource_type, "frameId": frame_id}),
+-            session_id: es.clone(),
+-        });
++        let chain = ctx.get_page_mut(page_id).and_then(|page| page.document_redirects.take())
++            .filter(|(id, _)| *id == net_event.request_id).map(|(_, chain)| chain).unwrap_or_default();
++        let mut previous = None;
++        for hop in chain {
++            if !net_event.intercepted || previous.is_some() {
++                let mut params = json!({"requestId":rid, "loaderId":loader_id, "frameId":frame_id,
++                    "type":"Document", "documentURL":hop.url, "timestamp":hop.timestamp, "wallTime":hop.timestamp,
++                    "initiator":{"type":"other"}, "request":{"url":hop.url, "method":hop.method}});
++                if let Some(response) = previous.take() { params["redirectResponse"] = response; }
++                ctx.pending_events.push(CdpEvent { method:"Network.requestWillBeSent".into(),
++                    params, session_id:es.clone() });
++            }
++            previous = Some(json!({"url":hop.url, "status":hop.status, "headers":hop.headers}));
++        }
++        if !net_event.intercepted || previous.is_some() {
++            let mut params = json!({"requestId":rid, "loaderId":loader_id, "documentURL":page_url,
++                "request":observed_request(ctx, page_id, net_event), "timestamp":net_event.timestamp,
++                "wallTime":net_event.timestamp, "initiator":{"type":"other"}, "type":net_event.resource_type,
++                "frameId":frame_id});
++            if let Some(response) = previous { params["redirectResponse"] = response; }
++            ctx.pending_events.push(CdpEvent { method:"Network.requestWillBeSent".into(),
++                params, session_id:es.clone() });
+         }
+     }
+ 
+@@ -988,7 +1052,7 @@
+         if Some(i) != nav_idx && !net_event.intercepted {
+             ctx.pending_events.push(CdpEvent {
+                 method: "Network.requestWillBeSent".into(),
+-                params: json!({"requestId": rid, "loaderId": loader_id, "documentURL": page_url, "request": {"url": net_event.url, "method": net_event.method, "headers": net_event.headers}, "timestamp": net_event.timestamp, "wallTime": net_event.timestamp, "initiator": {"type": "other"}, "type": net_event.resource_type, "frameId": frame_id}),
++                params: json!({"requestId": rid, "loaderId": loader_id, "documentURL": page_url, "request": observed_request(ctx, page_id, net_event), "timestamp": net_event.timestamp, "wallTime": net_event.timestamp, "initiator": {"type": "other"}, "type": net_event.resource_type, "frameId": frame_id}),
+                 session_id: es.clone(),
+             });
+         }
+@@ -1218,18 +1282,17 @@
+         .unwrap_or_else(|| format!("loader-blank-{page_id}"));
+     for network_event in network_events {
+         let request_id = &network_event.request_id;
+-        if !network_event.intercepted {
++        let started = obscura_js::ops::umbrarum_enabled() && ctx.get_page(page_id)
++            .and_then(|page| page.js.as_ref())
++            .is_some_and(|js| js.take_start_sent(request_id));
++        if !network_event.intercepted && !started {
+             ctx.pending_events.push(CdpEvent {
+                 method: "Network.requestWillBeSent".into(),
+                 params: json!({
+                     "requestId": request_id,
+                     "loaderId": loader_id,
+                     "documentURL": page_url,
+-                    "request": {
+-                        "url": network_event.url,
+-                        "method": network_event.method,
+-                        "headers": network_event.headers,
+-                    },
++                    "request": observed_request(ctx, page_id, network_event),
+                     "timestamp": network_event.timestamp,
+                     "wallTime": network_event.timestamp,
+                     "initiator": {"type": "script"},
+--- a/crates/obscura-net/src/document_progress.rs
++++ b/crates/obscura-net/src/document_progress.rs
+@@ -1,3 +1,4 @@
++// Modified for Umbrarum's optional Obscura integration. See the accompanying patch notes.
+ use std::future::Future;
+ use std::sync::{Arc, Mutex};
+ use url::Url;
+@@ -11,8 +12,18 @@
+ #[derive(Clone, Default)]
+ pub struct DocumentProgress(Arc<Mutex<ProgressState>>);
+ 
++/// Actual main-document redirect response, retained only until CDP emission.
++pub struct DocumentRedirect {
++    pub url: String,
++    pub method: String,
++    pub status: u16,
++    pub headers: Option<std::collections::HashMap<String, String>>,
++    pub timestamp: f64,
++}
++
+ #[derive(Default)]
+ struct ProgressState {
++    redirects: Vec<DocumentRedirect>,
+     claimed: bool,
+     intercepted: bool,
+     intercepted_document_url: Option<Url>,
+@@ -41,6 +52,7 @@
+         if let Ok(mut state) = self.0.lock() {
+             if !state.claimed {
+                 state.intercepted = false;
++                state.redirects.clear();
+                 state.intercepted_document_url = None;
+             }
+         }
+@@ -56,6 +68,10 @@
+                 }
+             }
+         });
++    }
++
++    pub fn take_redirects(&self) -> Vec<DocumentRedirect> {
++        self.0.lock().map(|mut state| std::mem::take(&mut state.redirects)).unwrap_or_default()
+     }
+ 
+     pub fn take(&self) -> Option<InterruptedDocument> {
+@@ -77,6 +93,23 @@
+             true
+         });
+         Self(if claimed { progress } else { None })
++    }
++
++    pub(crate) fn redirect(&self, url: &Url, method: &str, status: u16,
++        headers: &std::collections::HashMap<String, String>) {
++        let Some(progress) = &self.0 else { return; };
++        if !crate::cookies::umbrarum_enabled() { return; }
++        let Ok(mut state) = progress.0.lock() else { return; };
++        if state.redirects.len() >= 20 { return; }
++        let bytes: usize = headers.iter().map(|(k,v)| k.len() + v.len()).sum();
++        state.redirects.push(DocumentRedirect {
++            // A missing URL is deliberately invalid for the client. Never truncate.
++            url: if url.as_str().len() <= 65536 { url.to_string() } else { String::new() },
++            method: method.to_owned(), status,
++            headers: (bytes <= 65536).then(|| headers.clone()),
++            timestamp: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
++                .unwrap_or_default().as_secs_f64(),
++        });
+     }
+ 
+     pub fn response(self, response: Response, method: &str, referrer: &str) -> DocumentResponse {
+--- a/crates/obscura-net/src/lib.rs
++++ b/crates/obscura-net/src/lib.rs
+@@ -1,6 +1,7 @@
++// Modified for Umbrarum's optional Obscura integration. See the accompanying patch notes.
+ pub mod client;
+ mod document_progress;
+-pub use document_progress::{DocumentInterruption, DocumentProgress, DocumentRequest, DocumentResponse, InterruptedDocument};
++pub use document_progress::{DocumentRedirect, DocumentInterruption, DocumentProgress, DocumentRequest, DocumentResponse, InterruptedDocument};
+ pub mod cookies;
+ pub mod encoding;
+ pub mod interceptor;
+--- a/crates/obscura-net/src/client.rs
++++ b/crates/obscura-net/src/client.rs
+@@ -1,3 +1,4 @@
++// Modified for Umbrarum's optional Obscura integration. See the accompanying patch notes.
+ use std::collections::{HashMap, VecDeque};
+ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+@@ -1890,6 +1891,7 @@
+                             headers.retain(|name, _| !name.eq_ignore_ascii_case("authorization"));
+                         }
+                     }
++                    document_request.redirect(&current_url, method.as_str(), status.as_u16(), &response_headers);
+                     redirects.push(current_url.clone());
+                     current_url = next_url;
+                     if ((status == reqwest::StatusCode::MOVED_PERMANENTLY || status == reqwest::StatusCode::FOUND) && method == Method::POST)
+--- a/crates/obscura-browser/src/page/ownership.rs
++++ b/crates/obscura-browser/src/page/ownership.rs
+@@ -1,3 +1,4 @@
++// Modified for Umbrarum's optional Obscura integration. See the accompanying patch notes.
+ //! Transfer the target's Rust metadata while the old document stays on its
+ //! original thread until the provisional navigation commits or rolls back.
+ 
+@@ -112,6 +113,7 @@
+         let document_history_start = self.document_history_start;
+         let pending_history_traversal = take(&mut self.pending_history_traversal);
+         let network_events = take(&mut self.network_events);
++        let document_redirects = take(&mut self.document_redirects);
+         let response_bodies = take(&mut self.response_bodies);
+         let response_body_order = take(&mut self.response_body_order);
+         let network_event_counter = self.network_event_counter;
+@@ -161,6 +163,7 @@
+             document_history_start,
+             pending_history_traversal,
+             network_events,
++            document_redirects,
+             response_bodies,
+             response_body_order,
+             network_event_counter,
+--- a/crates/obscura-cdp/tests/page_frame_contract.rs
++++ b/crates/obscura-cdp/tests/page_frame_contract.rs
+@@ -1,3 +1,4 @@
++// Modified for Umbrarum's optional Obscura integration. See the accompanying patch notes.
+ use obscura_cdp::dispatch::{dispatch, CdpContext};
+ use obscura_cdp::types::CdpRequest;
+ use serde_json::{json, Value};
+@@ -133,7 +134,38 @@
+         ).expect("frame commit");
+         assert!(request < commit, "document request must precede frame commit");
+         assert_eq!(ctx.pending_events[request].params["requestId"], *loader);
+-        assert_eq!(ctx.pending_events[request].params["request"]["url"], format!("{base}child.html"));
++        if obscura_net::cookies::umbrarum_enabled() {
++            // Extension 1 reports each actual hop before the committed request.
++            let expected: &[(&str, Option<u16>)] = match path {
++                "child.html" => &[("child.html", None)],
++                "redirect.html" => &[("redirect.html", None), ("child.html", Some(307))],
++                "redirect-chain.html" => &[
++                    ("redirect-chain.html", None),
++                    ("redirect.html", Some(302)),
++                    ("child.html", Some(307)),
++                ],
++                _ => unreachable!(),
++            };
++            let requests: Vec<_> = ctx.pending_events.iter().enumerate()
++                .filter(|(_, e)| e.method == "Network.requestWillBeSent" && e.params["type"] == "Document")
++                .collect();
++            assert_eq!(requests.len(), expected.len());
++            for (i, ((index, event), (name, status))) in requests.iter().zip(expected).enumerate() {
++                assert!(*index < commit);
++                assert_eq!(event.params["requestId"], *loader);
++                assert_eq!(event.params["loaderId"], *loader);
++                assert_eq!(event.params["request"]["url"], format!("{base}{name}"));
++                if let Some(status) = status {
++                    let response = &event.params["redirectResponse"];
++                    assert_eq!(response["status"], *status);
++                    assert_eq!(response["url"], format!("{base}{}", expected[i - 1].0));
++                } else {
++                    assert!(event.params.get("redirectResponse").is_none());
++                }
++            }
++        } else {
++            assert_eq!(ctx.pending_events[request].params["request"]["url"], format!("{base}child.html"));
++        }
+         let response = ctx.pending_events.iter().find(|event|
+             event.method == "Network.responseReceived" && event.params["type"] == "Document"
+         ).expect("document response");

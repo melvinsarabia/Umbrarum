@@ -1,0 +1,102 @@
+use super::*;
+use crate::{Browser, Capture, Engine, Page};
+
+fn idle(browser: &Browser) -> bool {
+    let state = &browser.0.conn.0.state;
+    lock(&browser.0.contexts).is_empty()
+        && lock(&state.pending).is_empty()
+        && lock(&state.listeners).is_empty()
+        && lock(&state.sessions).is_empty()
+        && state.slots.available_permits() == MAX_PENDING
+        && state.bytes.available_permits() == COMMAND_BUDGET
+        && state.replies.available_permits() == REPLY_BUDGET
+}
+
+async fn contexts(browser: &Browser) -> Result<Vec<String>> {
+    let snapshot = browser
+        .0
+        .conn
+        .cleanup("Target.getBrowserContexts", json!({}))
+        .await?;
+    let mut ids: Vec<String> = serde_json::from_value(snapshot["browserContextIds"].clone())
+        .map_err(|_| Error::Unexpected("context IDs"))?;
+    ids.sort();
+    Ok(ids)
+}
+
+async fn check_session(page: &Page, value: usize) -> Result<()> {
+    let data: usize = page
+        .evaluate_with("n => globalThis.marker = n", &value)
+        .await?;
+    assert_eq!(data, value);
+    Ok(())
+}
+
+async fn churn(engine: Engine, executable: &str, patched: bool) -> Result<()> {
+    let mut plan = Browser::builder().executable(engine, std::env::var_os(executable).unwrap());
+    if patched {
+        plan = plan.obscura_extension();
+    }
+    let browser = plan.connect().await?;
+    let initial = contexts(&browser).await?;
+    assert!(idle(&browser));
+    for pair in 0..16 {
+        {
+            let (a, b) = tokio::try_join!(browser.new_context(), browser.new_context())?;
+            let (first, second) = tokio::try_join!(a.new_page(), b.new_page())?;
+            assert_eq!(contexts(&browser).await?.len(), initial.len() + 2);
+            let mut events = first.network_events(8, 64 << 10)?;
+            let cancelled = first.subscribe(Capture::default().expected(0))?;
+            let stopped = second.subscribe(Capture::default().expected(0))?;
+            // Interrupt another observer by dropping its owner without a stop waiter.
+            drop(second.subscribe(Capture::default())?);
+            tokio::try_join!(
+                check_session(&first, pair),
+                check_session(&second, 100 + pair)
+            )?;
+            first.cancellation().cancel();
+            assert!(matches!(events.next().await, Err(Error::Cancelled(_))));
+            assert!(cancelled.stop().await?.interrupted);
+            a.close().await?;
+            assert_eq!(
+                second.evaluate::<usize>("globalThis.marker").await?,
+                100 + pair
+            );
+            assert!(stopped.stop().await?.is_complete());
+            second.close().await?;
+            b.close().await?;
+        }
+        // Dropped subscriptions release their tasks asynchronously. Give them
+        // a bounded interval to relinquish the last session and byte permits.
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !idle(&browser) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("connection did not return to its idle resource counts");
+        assert_eq!(contexts(&browser).await?, initial);
+    }
+    browser.close().await?;
+    assert!(idle(&browser));
+    assert!(lock(&browser.0.conn.0.tasks).is_empty());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires CHROME"]
+async fn chrome_repeated_cleanup() -> Result<()> {
+    churn(Engine::Chrome, "CHROME", false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires OBSCURA"]
+async fn obscura_repeated_cleanup() -> Result<()> {
+    churn(Engine::Obscura, "OBSCURA", false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires OBSCURA_PATCHED"]
+async fn extension_repeated_cleanup() -> Result<()> {
+    churn(Engine::Obscura, "OBSCURA_PATCHED", true).await
+}

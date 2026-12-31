@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Sample list</title>
+<style>html, body { overflow-anchor: none; }</style>
+<main>
+  <label>Keyword <input id="term"></label>
+  <button id="apply">Show</button><output id="result"></output>
+  <script type="application/json" id="data">{"rows":[1,2]}</script>
+  <ul><li>1</li><li>2</li></ul>
+  <div style="height:4600px"></div>
+</main>
+<script>
+if ('scrollRestoration' in history) history.scrollRestoration = 'manual';
+const find = selector => document.querySelector(selector);
+find('#apply').onclick = () => { find('#result').textContent = find('#term').value };
+let busy = false;
+window.completed = 0;
+window.appendBatch = async () => {
+  if (busy || window.completed === 3) return;
+  busy = true;
+  const n = window.completed + 1;
+  const reply = await fetch('/batch?' + n, {
+    method: 'POST',
+    headers: {'Content-Type':'application/json','X-Fixture':'list'},
+    body: JSON.stringify({n})
+  });
+  const page = await reply.json();
+  for (const id of page.rows) {
+    const li = document.createElement('li');
+    li.textContent = String(id);
+    find('ul').appendChild(li);
+  }
+  window.completed = page.n;
+  busy = false;
+};
+let lastBatchY = 0;
+window.addEventListener('scroll', () => {
+  if (window.scrollY - lastBatchY < 300 || busy) return;
+  lastBatchY = window.scrollY;
+  window.appendBatch();
+});
+</script>
+</html>

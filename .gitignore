@@ -1,0 +1,8 @@
+/target/
+/output/
+/.env
+/.env.*
+*.log
+*.key
+*.pem
+__pycache__/
