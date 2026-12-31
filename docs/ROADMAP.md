@@ -85,12 +85,17 @@ The Chrome fixture allows that key's public-key fingerprint only in the
 test process. The normal launch path receives no such exception and the
 tests do not change the system certificate store.
 
+On Linux, keep `TMPDIR` short when running Chrome. Chrome creates a Unix
+socket under this directory and can exit before startup if the full socket
+path is too long. If a custom path causes this, run the example with
+`TMPDIR=/tmp` or another short, writable temporary directory.
+
 ```sh
 cargo test --locked --all-features -- --include-ignored --skip extension_ --test-threads=1
 cargo test --locked --all-features -- --ignored extension_ --test-threads=1
 ```
 
-Check [the example programs](../README.md#try-it-on-loopback) against each
+Check [the example programs](../README.md#quick-start) against each
 qualified engine. The [benchmark protocol](../benchmarks/README.md)
 describes the separate release-build workload and accounting rules.
 Review [the capability matrix](ENGINES.md) when a browser version changes.
