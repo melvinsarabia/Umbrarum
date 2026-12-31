@@ -1,5 +1,9 @@
 # Umbrarum 1.0.0 qualification
 
+This record describes the original 1.0.0 build. Test counts and the lockfile
+digest below apply to that build. Follow the [acceptance plan](ROADMAP.md)
+to check a later revision.
+
 The checks below used disposable local services, generated test credentials
 and fresh browser profiles. They cover the behavior in the
 [acceptance plan](ROADMAP.md) and [engine matrix](ENGINES.md).

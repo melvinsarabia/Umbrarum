@@ -1,4 +1,6 @@
-use super::{HttpSession, Redirect, Response, destination, transport};
+use super::{
+    HttpSession, Redirect, Response, destination, run_http, transport, validate_destination,
+};
 use crate::{
     Bytes, CancellationToken, Error, HeaderMap, HeaderName, HeaderValue, Method, Result,
     SiteContext, StatusCode, Url, cookies::Access, deadline::Deadline,
@@ -20,7 +22,7 @@ pub struct Request {
     timeout: Duration,
     limit: usize,
     redirects: usize,
-    cancel: CancellationToken,
+    cancel: Option<CancellationToken>,
 }
 
 impl Request {
@@ -30,7 +32,7 @@ impl Request {
             timeout: cfg.timeout,
             limit: cfg.byte_limit,
             redirects: cfg.redirect_limit,
-            cancel: CancellationToken::new(),
+            cancel: None,
             session,
             method,
             url: destination(url),
@@ -158,7 +160,7 @@ impl Request {
 
     /// Link a per-request cancellation token. Session cancellation still applies.
     pub fn cancellation(mut self, token: CancellationToken) -> Self {
-        self.cancel = token;
+        self.cancel = Some(token);
         self
     }
 
@@ -184,32 +186,47 @@ impl Request {
         let mut issues = Vec::new();
         let config = &self.session.client.config;
         loop {
-            if self.session.cancel.is_cancelled() || self.cancel.is_cancelled() {
+            if self.session.cancel.is_cancelled()
+                || self
+                    .cancel
+                    .as_ref()
+                    .is_some_and(CancellationToken::is_cancelled)
+            {
                 return Err(Error::Cancelled("HTTP request"));
             }
             if Instant::now() >= deadline.0 {
                 return Err(Error::Timeout("HTTP request"));
             }
-            let mut req = self
-                .session
-                .client
-                .inner
-                .request(method.clone(), url.clone())
-                .headers(headers.clone());
+            let mut req = reqwest::Request::new(method.clone(), url.clone());
+            *req.headers_mut() = if self.redirects == 0 {
+                std::mem::take(&mut headers)
+            } else {
+                headers.clone()
+            };
             if let Some(cookie) = self.session.jar()?.header(&url, &access)? {
-                req = req.header(COOKIE, cookie);
+                req.headers_mut()
+                    .try_insert(COOKIE, cookie)
+                    .map_err(|_| Error::Invalid("header count"))?;
             }
-            if let Some(bytes) = &body {
-                req = req.body(bytes.clone());
-            }
-            let req = req.build().map_err(|_| Error::Invalid("request"))?;
-            let result = deadline.run(&self.session.cancel, "HTTP request", async {
-                tokio::select! {
-                    biased;
-                    _ = self.cancel.cancelled() => Err(Error::Cancelled("HTTP request")),
-                    r = self.session.client.inner.execute(req) => r.map_err(|e| transport("HTTP request", config.proxy, e)),
-                }
-            }).await;
+            // Only 303 may follow a request with a body, and discards it.
+            let has_body = body.is_some();
+            *req.body_mut() = body.take().map(Into::into);
+            let send = async {
+                self.session
+                    .client
+                    .inner
+                    .execute(req)
+                    .await
+                    .map_err(|e| transport("HTTP request", config.proxy, e))
+            };
+            let result = run_http(
+                deadline,
+                &self.session.cancel,
+                self.cancel.as_ref(),
+                "HTTP request",
+                std::pin::pin!(send),
+            )
+            .await;
             let mut response = result.map_err(|e| {
                 if method.is_safe()
                     || matches!(
@@ -225,13 +242,20 @@ impl Request {
                     e.uncertain("HTTP write")
                 }
             })?;
-            self.session
-                .jar()?
-                .absorb(&url, response.headers(), &access, &mut issues);
+            if response.headers().contains_key(header::SET_COOKIE) {
+                self.session
+                    .jar()?
+                    .absorb(&url, response.headers(), &access, &mut issues);
+                for (name, value) in response.headers_mut() {
+                    if name == header::SET_COOKIE {
+                        value.set_sensitive(true);
+                    }
+                }
+            }
             let status = response.status();
             let follow = self.redirects != 0
                 && (status == StatusCode::SEE_OTHER
-                    || (body.is_none()
+                    || (!has_body
                         && matches!(method, Method::GET | Method::HEAD)
                         && matches!(status.as_u16(), 301 | 302 | 307 | 308)));
             let next = response
@@ -240,15 +264,10 @@ impl Request {
                 .filter(|_| follow)
                 .and_then(|v| v.to_str().ok())
                 .and_then(|v| url.join(v).ok())
-                .and_then(|v| destination(v.as_str()).ok())
+                .and_then(|v| validate_destination(v).ok())
                 .filter(|v| url.scheme() != "https" || v.scheme() == "https");
             let Some(next) = next else {
                 let elapsed = start.elapsed();
-                for (name, value) in response.headers_mut() {
-                    if name == header::SET_COOKIE {
-                        value.set_sensitive(true);
-                    }
-                }
                 tracing::debug!(
                     status = status.as_u16(),
                     redirects = history.len(),
@@ -285,7 +304,6 @@ impl Request {
                 if method != Method::HEAD {
                     method = Method::GET;
                 }
-                body = None;
                 for name in [
                     CONTENT_TYPE,
                     header::CONTENT_ENCODING,
@@ -295,9 +313,9 @@ impl Request {
                     headers.remove(name);
                 }
             }
+            access.redirected(&url, &next, &method);
             history.push(Redirect { url, status });
             url = next;
-            access.redirected(&url, &method);
         }
     }
 }

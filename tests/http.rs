@@ -300,6 +300,27 @@ async fn streaming_early_stop_limits_and_deadline() -> umbrarum::Result<()> {
 }
 
 #[tokio::test]
+async fn buffering_after_a_chunk_obeys_the_original_decoded_limit() -> umbrarum::Result<()> {
+    let site = Site::start().await;
+    let session = Client::new()?.session();
+    for limit in [12, 11] {
+        let mut response = session
+            .get(site.url("/stream"))
+            .byte_limit(limit)
+            .send()
+            .await?;
+        assert_eq!(response.chunk().await?.unwrap(), "prefix");
+        let rest = response.bytes().await;
+        if limit == 12 {
+            assert_eq!(rest?, "suffix");
+        } else {
+            assert!(matches!(rest, Err(Error::Limit { limit: n, .. }) if n == limit));
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn cancelling_one_reader_leaves_another_session_usable() -> umbrarum::Result<()> {
     let site = Site::start().await;
     let pool = Client::new()?;
@@ -334,6 +355,17 @@ async fn an_ambiguous_write_happens_once() -> umbrarum::Result<()> {
     let site = Site::start().await;
     let s = Client::new()?.session();
     let token = CancellationToken::new();
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    assert!(matches!(
+        s.post(site.url("/write"))
+            .body("never")
+            .cancellation(cancelled)
+            .send()
+            .await,
+        Err(Error::Cancelled(_))
+    ));
+    assert_eq!(site.counts.writes.load(Ordering::SeqCst), 0);
     let task = tokio::spawn(
         s.post(site.url("/write"))
             .body("one")

@@ -1,11 +1,11 @@
-use crate::{Error, HeaderMap, HeaderValue, Method, Result, Url};
+use crate::{Bytes, Error, HeaderMap, HeaderValue, Method, Result, Url};
 use cookie::{Cookie, SameSite};
 use http::header::SET_COOKIE;
+use indexmap::IndexMap;
 #[cfg(test)]
 mod tests;
 use std::{
     cmp::Reverse,
-    collections::BTreeMap,
     net::IpAddr,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -44,66 +44,69 @@ pub enum CookieIssue {
     Capacity,
 }
 
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct Key {
-    pub name: String,
-    pub domain: String,
-    pub path: String,
+    pub name: Box<str>,
+    pub domain: Box<str>,
+    pub path: Box<str>,
     pub host_only: bool,
 }
 
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Attributes {
-    pub value: String,
+    pub value: Box<str>,
     pub secure: bool,
     pub http_only: bool,
     pub same_site: Option<SameSite>,
     pub expires: Option<i64>,
 }
 
-pub(crate) type Entries = BTreeMap<Key, Attributes>;
+#[cfg(feature = "browser")]
+pub(crate) type Entries = std::collections::BTreeMap<Key, Attributes>;
 
 pub(crate) struct Jar {
-    pub entries: Entries,
-    created: BTreeMap<Key, u64>,
-    sequence: u64,
+    pub entries: IndexMap<Key, Attributes>,
+    // Replacing or deleting the earliest expiry can cause an early sweep,
+    // but a new cookie can never postpone a sweep past its own expiry.
+    next_expiry: i64,
     pub capacity: usize,
 }
 
 pub(crate) struct Access {
-    site: (String, String),
     same_site: bool,
     navigation: bool,
     safe: bool,
 }
 
-fn site(url: &Url) -> (String, String) {
+fn site(url: &Url) -> (&str, &str) {
     let host = url.host_str().unwrap_or_default();
     let domain = if url.domain().is_some() {
         psl::domain_str(host).unwrap_or(host)
     } else {
         host
     };
-    (url.scheme().into(), domain.into())
+    (url.scheme(), domain)
 }
 
 impl Access {
     pub(crate) fn new(url: &Url, context: &SiteContext, method: &Method) -> Self {
-        let origin = match context {
-            SiteContext::Direct => url,
-            SiteContext::Navigation(from) | SiteContext::Subresource(from) => from,
+        let same_site = match context {
+            SiteContext::Direct => true,
+            SiteContext::Navigation(from) | SiteContext::Subresource(from) => {
+                site(from) == site(url)
+            }
         };
-        let source = site(origin);
         Self {
-            same_site: source == site(url),
-            site: source,
+            same_site,
             navigation: !matches!(context, SiteContext::Subresource(_)),
             safe: method.is_safe(),
         }
     }
 
-    pub(crate) fn redirected(&mut self, url: &Url, method: &Method) {
-        self.same_site &= self.site == site(url);
+    pub(crate) fn redirected(&mut self, from: &Url, to: &Url, method: &Method) {
+        // Once the chain crosses sites, even a return to the original site
+        // remains cross-site. No owned copy of the initiating URL is needed.
+        self.same_site = self.same_site && site(from) == site(to);
         self.safe = method.is_safe();
     }
 
@@ -127,10 +130,15 @@ pub(crate) fn now() -> i64 {
 
 fn domain_matches(host: &str, domain: &str) -> bool {
     host == domain
-        || (host.parse::<IpAddr>().is_err()
-            && host
-                .strip_suffix(domain)
-                .is_some_and(|prefix| prefix.ends_with('.')))
+        || (host
+            .strip_suffix(domain)
+            .is_some_and(|prefix| prefix.ends_with('.'))
+            && host.parse::<IpAddr>().is_err())
+}
+
+fn name_prefix(name: &str, prefix: &str) -> bool {
+    name.get(..prefix.len())
+        .is_some_and(|s| s.eq_ignore_ascii_case(prefix))
 }
 
 fn path_matches(path: &str, scope: &str) -> bool {
@@ -149,15 +157,19 @@ impl Key {
     #[cfg(feature = "browser")]
     pub(crate) fn possible_parent(&self, url: &Url) -> bool {
         url.domain()
-            .is_some_and(|host| host != self.domain && domain_matches(host, &self.domain))
+            .is_some_and(|host| host != self.domain.as_ref() && domain_matches(host, &self.domain))
             && path_matches(url.path(), &self.path)
     }
 
+    #[cfg(feature = "browser")]
     pub(crate) fn matches(&self, url: &Url) -> bool {
-        url.host_str().is_some_and(|host| {
-            (host == self.domain || (!self.host_only && domain_matches(host, &self.domain)))
-                && path_matches(url.path(), &self.path)
-        })
+        url.host_str()
+            .is_some_and(|host| self.matches_scope(host, url.path()))
+    }
+
+    fn matches_scope(&self, host: &str, path: &str) -> bool {
+        (host == self.domain.as_ref() || (!self.host_only && domain_matches(host, &self.domain)))
+            && path_matches(path, &self.path)
     }
 
     pub(crate) fn validate(&self, attrs: &Attributes) -> std::result::Result<(), CookieIssue> {
@@ -181,7 +193,7 @@ impl Key {
             || self.path.bytes().any(|b| b.is_ascii_control() || b == b';')
             || (!self.host_only
                 && (psl::suffix_str(&self.domain) == Some(&self.domain)
-                    || !matches!(url::Host::parse(&self.domain),Ok(url::Host::Domain(ref d)) if *d==self.domain)
+                    || !matches!(url::Host::parse(&self.domain),Ok(url::Host::Domain(ref d)) if d==self.domain.as_ref())
                     || self
                         .domain
                         .split('.')
@@ -189,18 +201,18 @@ impl Key {
         {
             return Err(CookieIssue::Scope);
         }
-        let lower = self.name.to_ascii_lowercase();
-        if (lower.starts_with("__secure-")
-            || lower.starts_with("__host-")
-            || lower.starts_with("__http-")
+        let host = name_prefix(&self.name, "__Host-");
+        let http = name_prefix(&self.name, "__Http-");
+        if (name_prefix(&self.name, "__Secure-")
+            || host
+            || http
             || attrs.same_site == Some(SameSite::None))
             && !attrs.secure
         {
             return Err(CookieIssue::Insecure);
         }
-        if lower.starts_with("__host-") && (!self.host_only || self.path != "/")
-            || (lower.starts_with("__http-") || lower.starts_with("__host-http-"))
-                && !attrs.http_only
+        if host && (!self.host_only || self.path.as_ref() != "/")
+            || (http || name_prefix(&self.name, "__Host-Http-")) && !attrs.http_only
         {
             return Err(CookieIssue::Scope);
         }
@@ -246,24 +258,24 @@ fn parse(
             if !domain_matches(host, &parsed) {
                 return Err(CookieIssue::Scope);
             }
-            parsed
+            parsed.into_boxed_str()
         }
     };
-    if c.name().to_ascii_lowercase().starts_with("__host-") && c.path() != Some("/") {
+    if name_prefix(c.name(), "__Host-") && c.path() != Some("/") {
         return Err(CookieIssue::Scope);
     }
     let key = Key {
-        name: c.name().to_owned(),
+        name: c.name().into(),
         domain,
         path: c
             .path()
             .filter(|p| p.starts_with('/'))
             .unwrap_or_else(|| default_path(url))
-            .to_owned(),
+            .into(),
         host_only: c.domain().is_none(),
     };
     let attrs = Attributes {
-        value: c.value().to_owned(),
+        value: c.value().into(),
         secure: c.secure().unwrap_or(false),
         http_only: c.http_only().unwrap_or(false),
         same_site: c.same_site(),
@@ -285,34 +297,46 @@ fn parse(
 impl Jar {
     pub fn new(capacity: usize) -> Self {
         Self {
-            entries: BTreeMap::new(),
-            created: BTreeMap::new(),
-            sequence: 0,
+            entries: IndexMap::new(),
+            next_expiry: i64::MAX,
             capacity,
         }
     }
 
     pub fn purge(&mut self, time: i64) {
-        self.entries.retain(|key, attrs| {
-            let live = attrs.expires.is_none_or(|expiry| expiry > time);
-            if !live {
-                self.created.remove(key);
+        if time < self.next_expiry {
+            return;
+        }
+        self.next_expiry = i64::MAX;
+        self.entries.retain(|_, attrs| match attrs.expires {
+            Some(expiry) if expiry <= time => false,
+            Some(expiry) => {
+                self.next_expiry = self.next_expiry.min(expiry);
+                true
             }
-            live
+            None => true,
         });
     }
 
     pub fn put(&mut self, key: Key, value: Option<Attributes>) {
         if let Some(value) = value {
-            if !self.created.contains_key(&key) {
-                self.sequence = self.sequence.saturating_add(1);
-                self.created.insert(key.clone(), self.sequence);
+            if let Some(expiry) = value.expires {
+                self.next_expiry = self.next_expiry.min(expiry);
             }
+            // Replacement keeps the original position.
             self.entries.insert(key, value);
         } else {
-            self.created.remove(&key);
-            self.entries.remove(&key);
+            self.entries.shift_remove(&key);
         }
+    }
+
+    #[cfg(feature = "browser")]
+    pub fn snapshot(&self, url: &Url) -> Entries {
+        self.entries
+            .iter()
+            .filter(|(key, _)| key.matches(url))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
     }
 
     pub fn absorb(
@@ -357,18 +381,32 @@ impl Jar {
     }
 
     pub fn header(&mut self, url: &Url, access: &Access) -> Result<Option<HeaderValue>> {
+        if self.entries.is_empty() {
+            return Ok(None);
+        }
         let time = now();
         self.purge(time);
+        let Some(host) = url.host_str() else {
+            return Ok(None);
+        };
+        let path = url.path();
         let mut entries = self
             .entries
             .iter()
-            .filter(|(key, attrs)| key.matches(url) && attrs.eligible(url, access, time))
+            .filter(|(key, attrs)| {
+                key.matches_scope(host, path) && attrs.eligible(url, access, time)
+            })
             .collect::<Vec<_>>();
         if entries.is_empty() {
             return Ok(None);
         }
-        entries.sort_by_key(|(key, _)| (Reverse(key.path.len()), self.created.get(*key).copied()));
-        let mut result = String::new();
+        // Stable path order preserves insertion order among ties.
+        entries.sort_by_key(|(key, _)| Reverse(key.path.len()));
+        let size = entries
+            .iter()
+            .map(|(key, attrs)| key.name.len() + attrs.value.len() + 3)
+            .sum::<usize>();
+        let mut result = String::with_capacity(size - 2);
         for (key, attrs) in entries {
             if !result.is_empty() {
                 result.push_str("; ");
@@ -377,8 +415,8 @@ impl Jar {
             result.push('=');
             result.push_str(&attrs.value);
         }
-        let mut header =
-            HeaderValue::from_str(&result).map_err(|_| Error::Invalid("cookie header"))?;
+        let mut header = HeaderValue::from_maybe_shared(Bytes::from(result))
+            .map_err(|_| Error::Invalid("cookie header"))?;
         header.set_sensitive(true);
         Ok(Some(header))
     }

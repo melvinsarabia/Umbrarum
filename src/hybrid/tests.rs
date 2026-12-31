@@ -37,7 +37,7 @@ fn partition_and_unrepresentable_attributes_fail_before_import() {
     }
     let (key, attrs) = parse_browser(&browser_cookie(), &url).unwrap();
     assert!(!key.host_only);
-    assert_eq!(key.domain, "example.test");
+    assert_eq!(key.domain.as_ref(), "example.test");
     let attrs = attrs.unwrap();
     assert!(attrs.http_only && attrs.secure);
     assert_eq!(attrs.same_site, Some(SameSite::None));
@@ -157,7 +157,7 @@ async fn engine_cookies(engine: Engine, extended: bool) -> Result<()> {
         .browser_entries(&Url::parse(&url).unwrap(), session.page.deadline()?)
         .await?;
     let (name, cookie) = stored.entries.first_key_value().unwrap();
-    assert_eq!(name.name, "__Host-id");
+    assert_eq!(name.name.as_ref(), "__Host-id");
     assert!(name.host_only && cookie.http_only && cookie.secure && cookie.expires.unwrap() > now());
     assert_eq!(cookie.same_site, Some(SameSite::Strict));
     let subdomain = "https://one.example.test/path";
@@ -337,6 +337,16 @@ fn scope_collisions_and_unrelated_eviction_are_detected() {
     assert!(!plan.verified(&before, &after, &source));
     after.keys.insert(unrelated);
     assert!(plan.verified(&before, &after, &source));
+    // A missing value alone is insufficient proof of deletion. An expired
+    // or unreported entry may still occupy its browser storage slot.
+    let empty = Entries::new();
+    let deletion = Plan::between(&empty, &source, &source, &url, &access).unwrap();
+    let hidden = BrowserSnapshot {
+        keys: after.keys.clone(),
+        entries: Entries::new(),
+    };
+    assert!(!deletion.verified(&after, &hidden, &empty));
+    assert!(deletion.verified(&after, &before, &empty));
     source.insert(local, value.unwrap());
     let plan = Plan::between(&source, &before.entries, &Entries::new(), &url, &access).unwrap();
     assert!(matches!(

@@ -5,7 +5,7 @@ fn idle(browser: &Browser) -> bool {
     let state = &browser.0.conn.0.state;
     lock(&browser.0.contexts).is_empty()
         && lock(&state.pending).is_empty()
-        && lock(&state.listeners).is_empty()
+        // Listener queues are owned by their session.
         && lock(&state.sessions).is_empty()
         && state.slots.available_permits() == MAX_PENDING
         && state.bytes.available_permits() == COMMAND_BUDGET

@@ -229,6 +229,22 @@ async fn exercise(engine: Engine, extended: bool) -> Result<()> {
     assert_eq!(input.attribute("id").await?.as_deref(), Some("term"));
     assert!(input.attribute("absent").await?.is_none());
     assert!(input.html().await?.contains("term"));
+    // A late element may require several lookups. The action still runs once.
+    page.evaluate::<()>(
+        r#"(() => {
+            window.clicks = 0;
+            setTimeout(() => {
+                const b = document.createElement('button');
+                b.id = 'later';
+                b.onclick = () => { window.clicks++ };
+                document.body.appendChild(b);
+            }, 60);
+            return null;
+        })()"#,
+    )
+    .await?;
+    page.locator("#later").click().await?;
+    assert_eq!(page.evaluate::<usize>("window.clicks").await?, 1);
     assert!(page.html().await?.contains("Sample list"));
     let node = page.locator("#result");
     assert!(page.evaluate::<bool>("(()=>{const old=document.querySelector('#result');const fresh=document.createElement('output');fresh.id='result';fresh.textContent='replaced';old.parentNode.replaceChild(fresh,old);return document.querySelector('#result')!==old})()").await?);
