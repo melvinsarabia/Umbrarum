@@ -118,10 +118,11 @@ impl HybridSession {
             .await
     }
 
-    fn snapshot(&self, engine: Engine) -> Result<Entries> {
+    fn snapshot(&self, url: &Url, engine: Engine) -> Result<Entries> {
         let mut jar = self.http.jar()?;
         jar.purge(now());
-        let mut entries = jar.entries.clone();
+        let mut entries = jar.snapshot(url);
+        drop(jar);
         normalize(&mut entries, engine);
         Ok(entries)
     }
@@ -168,7 +169,7 @@ impl HybridSession {
         let time = now();
         baseline.retain(|_, attrs| attrs.expires.is_none_or(|t| t > time));
         let engine = self.page.engine();
-        let local = self.snapshot(engine)?;
+        let local = self.snapshot(&url, engine)?;
         let remote = self.browser_entries(&url, deadline).await?;
         let (src, dst) = match direction {
             Direction::ToBrowser => (&local, &remote.entries),
@@ -188,7 +189,7 @@ impl HybridSession {
         match direction {
             Direction::ToHttp => {
                 let mut jar = self.http.jar()?;
-                let mut current = jar.entries.clone();
+                let mut current = jar.snapshot(&url);
                 normalize(&mut current, engine);
                 plan.check(&local, &current)?;
                 if jar.entries.len() + plan.inserts
@@ -204,7 +205,7 @@ impl HybridSession {
                 }
             }
             Direction::ToBrowser => {
-                plan.check(&local, &self.snapshot(engine)?)?;
+                plan.check(&local, &self.snapshot(&url, engine)?)?;
                 if !plan.changed.is_empty() {
                     self.apply(&url, &plan, src, deadline)
                         .await
@@ -217,7 +218,7 @@ impl HybridSession {
                         return Err(Error::Unexpected("browser cookie verification")
                             .uncertain("browser cookie update"));
                     }
-                    plan.check(&local, &self.snapshot(engine)?)
+                    plan.check(&local, &self.snapshot(&url, engine)?)
                         .map_err(|e| e.uncertain("browser cookie update"))?;
                 }
             }
@@ -266,12 +267,12 @@ impl HybridSession {
             if self.page.engine() == Engine::Obscura && !extended && key.possible_parent(url) {
                 return Err(Error::CookieScope("Obscura omitted parent-domain scope"));
             }
-            keys.insert(key.clone());
             if let Some(attrs) = attrs
-                && entries.insert(key, attrs).is_some()
+                && entries.insert(key.clone(), attrs).is_some()
             {
                 return Err(Error::CookieScope("ambiguous cookie identities"));
             }
+            keys.insert(key);
         }
         normalize(&mut entries, self.page.engine());
         Ok(BrowserSnapshot { entries, keys })
@@ -284,14 +285,14 @@ impl HybridSession {
         source: &Entries,
         deadline: Deadline,
     ) -> Result<()> {
-        let mut updates = Vec::new();
+        let mut updates = Vec::with_capacity(plan.report.copied);
         for key in &plan.changed {
-            let domain = if key.host_only {
-                key.domain.clone()
-            } else {
-                format!(".{}", key.domain)
-            };
             let Some(attrs) = source.get(key) else {
+                let domain = if key.host_only {
+                    key.domain.to_string()
+                } else {
+                    format!(".{}", key.domain)
+                };
                 self.page
                     .call(
                         "Network.deleteCookies",
@@ -306,7 +307,7 @@ impl HybridSession {
             if key.host_only {
                 entry["url"] = url.origin().ascii_serialization().into();
             } else {
-                entry["domain"] = domain.into();
+                entry["domain"] = format!(".{}", key.domain).into();
             }
             if let Some(site) = attrs.same_site {
                 entry["sameSite"] = site.to_string().into();
@@ -317,8 +318,10 @@ impl HybridSession {
             updates.push(entry);
         }
         if !updates.is_empty() {
+            let mut params = json!({});
+            params["cookies"] = Value::Array(updates);
             self.page
-                .call("Network.setCookies", json!({"cookies":updates}), deadline)
+                .call("Network.setCookies", params, deadline)
                 .await?;
         }
         Ok(())
@@ -377,11 +380,9 @@ impl Plan {
             .keys()
             .chain(dst.keys())
             .chain(base.keys())
+            .filter(|key| key.matches(url))
             .collect::<BTreeSet<_>>();
         for key in keys {
-            if !key.matches(url) {
-                continue;
-            }
             let (from, to, old) = (src.get(key), dst.get(key), base.get(key));
             if [from, to, old]
                 .into_iter()
@@ -498,19 +499,20 @@ impl Plan {
         after: &BrowserSnapshot,
         source: &Entries,
     ) -> bool {
-        let mut expected = before.keys.clone();
         for key in &self.changed {
-            if after.entries.get(key) != source.get(key) {
+            if after.entries.get(key) != source.get(key)
+                || after.keys.contains(key) != source.contains_key(key)
+            {
                 return false;
             }
-            if source.contains_key(key) {
-                expected.insert(key.clone());
-            } else {
-                expected.remove(key);
-            }
         }
+        // Check additions and removals even for identities outside the target.
+        // Comparing the sets directly avoids cloning the whole browser store.
         let changed: BTreeSet<_> = self.changed.iter().collect();
-        after.keys == expected
+        before
+            .keys
+            .symmetric_difference(&after.keys)
+            .all(|key| changed.contains(key))
             && before
                 .entries
                 .iter()
@@ -531,12 +533,13 @@ fn parse_browser(value: &Value, url: &Url) -> Result<(Key, Option<Attributes>)> 
     };
     let domain = text("domain")?;
     let key = Key {
-        name: text("name")?.to_owned(),
-        path: text("path")?.to_owned(),
+        name: text("name")?.into(),
+        path: text("path")?.into(),
         domain: domain
             .strip_prefix('.')
             .unwrap_or(domain)
-            .to_ascii_lowercase(),
+            .to_ascii_lowercase()
+            .into_boxed_str(),
         host_only: !domain.starts_with('.'),
     };
     if !key.matches(url) {
@@ -569,7 +572,7 @@ fn parse_browser(value: &Value, url: &Url) -> Result<(Key, Option<Attributes>)> 
         return Ok((key, None));
     }
     let attrs = Attributes {
-        value: text("value")?.to_owned(),
+        value: text("value")?.into(),
         secure: boolean("secure")?,
         http_only: boolean("httpOnly")?,
         same_site,

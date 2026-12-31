@@ -85,7 +85,6 @@ pub(super) struct Packet {
 }
 
 struct Listener {
-    session: String,
     filter: Events,
     tx: mpsc::Sender<Packet>,
     budget: Arc<Semaphore>,
@@ -93,9 +92,15 @@ struct Listener {
     loss: Arc<tokio::sync::Notify>,
 }
 
+struct Routes {
+    cancel: CancellationToken,
+    listeners: HashMap<u64, Listener>,
+}
+
 /// The registration is removed even if an awaiting action is abandoned.
 pub(super) struct Tap {
     state: Weak<State>,
+    session: String,
     id: u64,
     pub rx: mpsc::Receiver<Packet>,
     pub lost: Arc<AtomicU64>,
@@ -104,8 +109,10 @@ pub(super) struct Tap {
 
 impl Tap {
     pub fn unregister(&self) {
-        if let Some(state) = self.state.upgrade() {
-            lock(&state.listeners).remove(&self.id);
+        if let Some(state) = self.state.upgrade()
+            && let Some(routes) = lock(&state.sessions).get_mut(&self.session)
+        {
+            routes.listeners.remove(&self.id);
         }
     }
 }
@@ -125,8 +132,7 @@ struct Pending {
 struct State {
     next: AtomicU64,
     pending: Mutex<HashMap<u64, Pending>>,
-    listeners: Mutex<HashMap<u64, Listener>>,
-    sessions: Mutex<HashMap<String, CancellationToken>>,
+    sessions: Mutex<HashMap<String, Routes>>,
     stopped: CancellationToken,
     slots: Semaphore,
     bytes: Arc<Semaphore>,
@@ -138,7 +144,7 @@ impl State {
         self.stopped.cancel();
         self.slots.close();
         self.bytes.close();
-        lock(&self.listeners).clear();
+        lock(&self.sessions).clear();
         for (_, call) in lock(&self.pending).drain() {
             let _ = call.reply.send(Err(reason.clone()));
         }
@@ -189,11 +195,13 @@ impl State {
         let params = &message["params"];
         if method == "Target.detachedFromTarget" {
             if let Some(session) = params["sessionId"].as_str() {
-                let cancel = lock(&self.sessions).get(session).cloned();
+                let cancel = lock(&self.sessions).get(session).map(|s| s.cancel.clone());
                 if let Some(token) = cancel {
                     token.cancel();
                 }
-                lock(&self.listeners).retain(|_, tap| tap.session != session);
+                if let Some(routes) = lock(&self.sessions).get_mut(session) {
+                    routes.listeners.clear();
+                }
                 lock(&self.pending).retain(|_, p| p.session.as_deref() != Some(session));
             }
             return Ok(());
@@ -203,8 +211,12 @@ impl State {
         };
         let bytes = u32::try_from(raw.len()).map_err(|_| malformed())?;
         let mut pressure = None;
-        for tap in lock(&self.listeners).values() {
-            if tap.session != session || !tap.filter.accepts(method, params) {
+        let sessions = lock(&self.sessions);
+        let Some(routes) = sessions.get(session) else {
+            return Ok(());
+        };
+        for tap in routes.listeners.values() {
+            if !tap.filter.accepts(method, params) {
                 continue;
             }
             let sent = tap
@@ -229,6 +241,7 @@ impl State {
                 tap.loss.notify_one();
             }
         }
+        drop(sessions);
         if let Some(lost_events) = pressure {
             tracing::debug!(lost_events, "event queue pressure");
         }
@@ -378,7 +391,6 @@ impl Connection {
         let state = Arc::new(State {
             next: AtomicU64::new(1),
             pending: Mutex::default(),
-            listeners: Mutex::default(),
             sessions: Mutex::default(),
             stopped: CancellationToken::new(),
             slots: Semaphore::new(MAX_PENDING),
@@ -441,7 +453,13 @@ impl Connection {
         if sessions.contains_key(&id) {
             return Err(Error::Unexpected("duplicate CDP session"));
         }
-        sessions.insert(id.clone(), cancel.clone());
+        sessions.insert(
+            id.clone(),
+            Routes {
+                cancel: cancel.clone(),
+                listeners: HashMap::new(),
+            },
+        );
         Ok(Session {
             state: Arc::downgrade(state),
             id,
@@ -454,20 +472,17 @@ impl Connection {
         let (tx, rx) = mpsc::channel(count);
         let lost = Arc::new(AtomicU64::new(0));
         let loss = Arc::new(tokio::sync::Notify::new());
-        let mut listeners = lock(&state.listeners);
+        let mut sessions = lock(&state.sessions);
         if state.stopped.is_cancelled() {
             return Err(disconnected());
         }
-        if lock(&state.sessions)
-            .get(session)
-            .is_none_or(CancellationToken::is_cancelled)
-        {
-            return Err(Error::Closed("CDP session"));
-        }
-        listeners.insert(
+        let routes = sessions
+            .get_mut(session)
+            .filter(|s| !s.cancel.is_cancelled())
+            .ok_or(Error::Closed("CDP session"))?;
+        routes.listeners.insert(
             id,
             Listener {
-                session: session.into(),
                 filter,
                 tx,
                 budget: Arc::new(Semaphore::new(bytes)),
@@ -477,6 +492,7 @@ impl Connection {
         );
         Ok(Tap {
             state: Arc::downgrade(state),
+            session: session.into(),
             id,
             rx,
             lost,

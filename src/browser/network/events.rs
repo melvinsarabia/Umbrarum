@@ -175,8 +175,7 @@ impl EventStream {
         let id = p["requestId"]
             .as_str()
             .filter(|s| !s.is_empty() && s.len() <= 512)
-            .ok_or(Error::Unexpected("network event ID"))?
-            .to_owned();
+            .ok_or(Error::Unexpected("network event ID"))?;
         match packet.message["method"].as_str() {
             Some("Fetch.requestPaused") => {
                 let req = &p["request"];
@@ -187,7 +186,7 @@ impl EventStream {
                 let url =
                     Url::parse(req["url"].as_str().ok_or_else(invalid)?).map_err(|_| invalid())?;
                 Ok(NetworkEvent::Paused(Box::new(PausedRequest {
-                    id,
+                    id: id.to_owned(),
                     network_id: p["networkId"].as_str().map(str::to_owned),
                     url,
                     resource_type: p["resourceType"].as_str().unwrap_or("Other").to_owned(),
@@ -202,9 +201,10 @@ impl EventStream {
                     .map(|info| worker::response(info).ok_or(Error::Unexpected("redirect event")))
                     .transpose()?
                     .map(Box::new);
-                let hop = self.hops.advance(&id, redirect.is_some(), self.capacity)?;
-                let request = worker::request(&self.page, p, &id, hop)
-                    .ok_or(Error::Unexpected("request event"))?;
+                let hop = self.hops.advance(id, redirect.is_some(), self.capacity)?;
+                let request = worker::RequestHead::parse(p)
+                    .ok_or(Error::Unexpected("request event"))?
+                    .capture(&self.page, id, hop);
                 Ok(NetworkEvent::Request {
                     request: Box::new(request),
                     redirect,
@@ -214,18 +214,18 @@ impl EventStream {
                 let response =
                     worker::response(&p["response"]).ok_or(Error::Unexpected("response event"))?;
                 Ok(NetworkEvent::Response {
-                    id,
+                    id: id.to_owned(),
                     response: Box::new(response),
                 })
             }
             Some("Network.loadingFinished") => {
-                self.hops.0.remove(&id);
-                Ok(NetworkEvent::Finished { id })
+                self.hops.0.remove(id);
+                Ok(NetworkEvent::Finished { id: id.to_owned() })
             }
             Some("Network.loadingFailed") => {
-                self.hops.0.remove(&id);
+                self.hops.0.remove(id);
                 Ok(NetworkEvent::Failed {
-                    id,
+                    id: id.to_owned(),
                     cancelled: p["canceled"].as_bool(),
                 })
             }

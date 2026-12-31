@@ -1,4 +1,4 @@
-use super::transport;
+use super::{run_http, transport};
 use crate::{
     Bytes, CancellationToken, CookieIssue, Error, HeaderMap, Result, StatusCode, Url,
     deadline::Deadline,
@@ -32,7 +32,7 @@ pub struct Response {
     pub(super) elapsed: Duration,
     pub(super) deadline: Deadline,
     pub(super) session: CancellationToken,
-    pub(super) cancel: CancellationToken,
+    pub(super) cancel: Option<CancellationToken>,
     pub(super) limit: usize,
     pub(super) read: usize,
     pub(super) failure: Option<Error>,
@@ -102,16 +102,20 @@ impl Response {
         let Some(inner) = self.inner.as_mut() else {
             return Ok(None);
         };
-        let result = self
-            .deadline
-            .run(&self.session, "HTTP body", async {
-                tokio::select! {
-                    biased;
-                    _ = self.cancel.cancelled() => Err(Error::Cancelled("HTTP body")),
-                    chunk = inner.chunk() => chunk.map_err(|e| transport("HTTP body", false, e)),
-                }
-            })
-            .await;
+        let read = async {
+            inner
+                .chunk()
+                .await
+                .map_err(|e| transport("HTTP body", false, e))
+        };
+        let result = run_http(
+            self.deadline,
+            &self.session,
+            self.cancel.as_ref(),
+            "HTTP body",
+            std::pin::pin!(read),
+        )
+        .await;
         match result {
             Ok(Some(bytes)) if bytes.len() <= self.limit - self.read => {
                 self.read += bytes.len();

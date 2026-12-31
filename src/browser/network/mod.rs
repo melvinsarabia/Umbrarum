@@ -298,15 +298,16 @@ impl Capture {
         self
     }
 
-    fn matches(&self, req: &NetworkRequest) -> bool {
-        self.pattern
-            .as_ref()
-            .is_none_or(|s| req.url.as_str().contains(s))
-            && self.method.as_ref().is_none_or(|m| m == req.method)
+    fn matches(&self, url: &Url, method: &Method, resource: &str) -> bool {
+        self.method.as_ref().is_none_or(|m| m == method)
             && self
                 .resource
                 .as_ref()
-                .is_none_or(|s| s.eq_ignore_ascii_case(&req.resource_type))
+                .is_none_or(|s| s.eq_ignore_ascii_case(resource))
+            && self
+                .pattern
+                .as_ref()
+                .is_none_or(|s| url.as_str().contains(s))
     }
 
     fn validate(&self, page: &Page) -> Result<()> {
@@ -443,7 +444,8 @@ impl Drop for Lease {
 }
 
 struct Item {
-    exchange: Exchange,
+    // Keep empty channel slots and pending-map buckets small.
+    exchange: Box<Exchange>,
     lease: Lease,
     response_seen: bool,
 }
@@ -536,8 +538,10 @@ impl Subscription {
     pub async fn next(&mut self) -> Result<Exchange> {
         let deadline = crate::deadline::Deadline::after(self.timeout)?;
         loop {
-            let stats = self.stats();
-            let loss = stats.lost_events.saturating_add(stats.lost_records);
+            let loss = self
+                .lost_events
+                .load(Ordering::Relaxed)
+                .saturating_add(self.stats.lost.load(Ordering::Relaxed));
             if loss > self.notified {
                 let lost = loss - self.notified;
                 self.notified = loss;
@@ -546,7 +550,7 @@ impl Subscription {
             tokio::select! {
                 biased;
                 _=self.stats.loss.notified()=>continue,
-                item=self.rx.recv()=>return item.map(|i|i.exchange).ok_or(Error::Closed("subscription")),
+                item=self.rx.recv()=>return item.map(|i|*i.exchange).ok_or(Error::Closed("subscription")),
                 _=tokio::time::sleep_until(deadline.0)=>return Err(Error::Timeout("matching response")),
             }
         }
@@ -566,7 +570,7 @@ impl Subscription {
             .map_err(|_| Error::Unexpected("observer worker"))?;
         let mut remaining = Vec::with_capacity(self.rx.len());
         while let Ok(item) = self.rx.try_recv() {
-            remaining.push(item.exchange);
+            remaining.push(*item.exchange);
         }
         let stats = self.stats();
         tracing::debug!(

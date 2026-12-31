@@ -131,16 +131,24 @@ async fn context(server: &Server) -> Socket {
     exchange(&mut ws, "Target.createTarget", json!({"targetId":"tab"})).await;
     ws
 }
+async fn setup_commands(ws: &mut Socket) -> [Value; 3] {
+    exchange(ws, "Target.attachToTarget", json!({"sessionId":"primary"})).await;
+    let commands = [read(ws).await, read(ws).await, read(ws).await];
+    for (command, method) in
+        commands
+            .iter()
+            .zip(["Page.enable", "Runtime.enable", "Network.enable"])
+    {
+        assert_eq!(command["method"], method);
+        assert_eq!(command["sessionId"], "primary");
+    }
+    commands
+}
 async fn page(server: &Server) -> Socket {
     let mut ws = context(server).await;
-    exchange(
-        &mut ws,
-        "Target.attachToTarget",
-        json!({"sessionId":"primary"}),
-    )
-    .await;
-    for method in ["Page.enable", "Runtime.enable", "Network.enable"] {
-        exchange(&mut ws, method, json!({})).await;
+    // Independent domain replies can arrive in any order.
+    for command in setup_commands(&mut ws).await.iter().rev() {
+        respond(&mut ws, command, json!({})).await;
     }
     ws
 }
@@ -227,6 +235,44 @@ async fn failed_target_attachment_disposes_the_partial_tab() -> Result<()> {
 }
 
 #[tokio::test]
+async fn locators_only_poll_when_the_element_is_missing() -> Result<()> {
+    let server = Server::new().await;
+    let fixture = async {
+        let mut ws = page(&server).await;
+        // One command for a ready text read, two for a late node, one
+        // each for a missing attribute and an unrecognized action reply.
+        for value in [
+            json!(["ready"]),
+            json!([]),
+            json!([null]),
+            json!([null]),
+            Value::Null,
+        ] {
+            exchange(
+                &mut ws,
+                "Runtime.evaluate",
+                json!({"result":{"value":value}}),
+            )
+            .await;
+        }
+        dispose(&mut ws).await;
+    };
+    let client = async {
+        let browser = server.builder().connect().await?;
+        let context = browser.new_context().await?;
+        let tab = context.new_page().await?;
+        let node = tab.locator("button");
+        assert_eq!(node.text().await?, "ready");
+        node.click().await?;
+        assert_eq!(node.attribute("absent").await?, None);
+        assert!(matches!(node.click().await, Err(Error::Decode(_))));
+        context.close().await?;
+        browser.close().await
+    };
+    tokio::join!(client, fixture).0
+}
+
+#[tokio::test]
 async fn disconnect_after_action_is_uncertain_and_never_replayed() -> Result<()> {
     let server = Server::new().await;
     let fixture = async {
@@ -274,19 +320,48 @@ async fn disconnect_after_action_is_uncertain_and_never_replayed() -> Result<()>
 }
 
 #[tokio::test]
+async fn failed_domain_setup_closes_the_tab_and_ignores_late_replies() -> Result<()> {
+    let server = Server::new().await;
+    let fixture = async {
+        let mut ws = context(&server).await;
+        let [page, runtime, network] = setup_commands(&mut ws).await;
+        write(
+            &mut ws,
+            json!({"id":runtime["id"],"sessionId":"primary","error":{"code":-32001}}),
+        )
+        .await;
+        let close = read(&mut ws).await;
+        assert_eq!(close["method"], "Target.closeTarget");
+        assert_eq!(close["params"]["targetId"], "tab");
+        respond(&mut ws, &network, json!({})).await;
+        respond(&mut ws, &page, json!({})).await;
+        respond(&mut ws, &close, json!({"success":true})).await;
+        dispose(&mut ws).await;
+    };
+    let client = async {
+        let browser = server.builder().connect().await?;
+        let context = browser.new_context().await?;
+        assert!(matches!(
+            context.new_page().await,
+            Err(Error::Protocol {
+                method: "Runtime.enable",
+                code: -32001,
+                ..
+            })
+        ));
+        context.close().await?;
+        browser.close().await
+    };
+    tokio::join!(client, fixture).0
+}
+
+#[tokio::test]
 async fn context_close_during_tab_setup_does_not_deadlock_or_double_close() -> Result<()> {
     let server = Server::new().await;
     let enabling = tokio::sync::Notify::new();
     let fixture = async {
         let mut ws = context(&server).await;
-        exchange(
-            &mut ws,
-            "Target.attachToTarget",
-            json!({"sessionId":"primary"}),
-        )
-        .await;
-        let setup = read(&mut ws).await;
-        assert_eq!(setup["method"], "Page.enable");
+        setup_commands(&mut ws).await;
         enabling.notify_one();
         exchange(&mut ws, "Target.closeTarget", json!({"success":true})).await;
         dispose(&mut ws).await;
@@ -322,6 +397,76 @@ async fn events(ws: &mut Socket, session: &str) {
     ] {
         write(ws, json!({"sessionId":session,"method":method,"params":p})).await;
     }
+}
+
+#[tokio::test]
+async fn excluded_uploads_preserve_redirect_steps_and_invalid_identities_count_as_loss()
+-> Result<()> {
+    let server = Server::new().await;
+    let fixture = async {
+        let mut ws = page(&server).await;
+        let trigger = read(&mut ws).await;
+        for (method, params) in [
+            (
+                "Network.requestWillBeSent",
+                json!({"requestId":"bad",
+                "request":{"url":"not a URL","method":"POST"}}),
+            ),
+            (
+                "Network.requestWillBeSent",
+                json!({"requestId":"a","type":"Fetch",
+                "request":{"url":"http://example.test/other","method":"POST",
+                    "postData":"x".repeat(8192)}}),
+            ),
+            (
+                "Network.requestWillBeSent",
+                json!({"requestId":"a","type":"Fetch",
+                "redirectResponse":{"status":307},"request":{"method":"POST",
+                    "url":"http://EXAMPLE.test:80/dir/../keep","headers":{"X-Test":"yes"},
+                    "postDataEntries":[{"bytes":"AQID"}]}}),
+            ),
+            (
+                "Network.responseReceived",
+                json!({"requestId":"a","response":{
+                "url":"http://example.test/keep","status":200,"headers":{}}}),
+            ),
+            ("Network.loadingFinished", json!({"requestId":"a"})),
+        ] {
+            write(
+                &mut ws,
+                json!({"sessionId":"primary","method":method,"params":params}),
+            )
+            .await;
+        }
+        respond(&mut ws, &trigger, json!({"result":{"value":true}})).await;
+        dispose(&mut ws).await;
+    };
+    let client = async {
+        let browser = server.builder().connect().await?;
+        let context = browser.new_context().await?;
+        let tab = context.new_page().await?;
+        let capture = tab.subscribe(
+            Capture::default()
+                .url_contains("example.test/keep")
+                .resource_type("fetch")
+                .method(umbrarum::Method::POST)
+                .metadata_only()
+                .retained_bytes(2048),
+        )?;
+        assert!(tab.evaluate::<bool>("trigger()").await?);
+        let report = capture.stop().await?;
+        assert_eq!(report.stats.lost_events, 0);
+        assert_eq!(report.stats.lost_records, 1);
+        assert_eq!(report.stats.matched, 1);
+        assert_eq!(report.stats.recorded, 1);
+        assert_eq!(report.stats.incomplete, 0);
+        let request = &report.remaining[0].request;
+        assert_eq!(request.redirect_step, 1);
+        assert_eq!(request.headers.value().unwrap()["x-test"], "yes");
+        assert_eq!(request.post_data.value().unwrap().as_ref(), &[1, 2, 3]);
+        browser.close().await
+    };
+    tokio::join!(client, fixture).0
 }
 
 #[tokio::test]

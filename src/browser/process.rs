@@ -198,6 +198,8 @@ impl Owned {
             Engine::Chrome => "DevToolsActivePort",
             Engine::Obscura => "ready.json",
         });
+        // Check fast launches promptly, then bound the polling rate.
+        let mut delay = Duration::from_millis(2);
         loop {
             if self
                 .child
@@ -237,7 +239,8 @@ impl Owned {
                 }
                 _ => {}
             }
-            sleep(Duration::from_millis(20)).await;
+            sleep(delay).await;
+            delay = (delay * 2).min(Duration::from_millis(20));
         }
     }
 
@@ -245,6 +248,7 @@ impl Owned {
     // notification must neither strand a waiter nor prompt a second signal.
     async fn wait_for_exit(&mut self, limit: Duration) -> Result<bool> {
         let deadline = tokio::time::Instant::now() + limit;
+        let mut delay = Duration::from_millis(1);
         loop {
             if self
                 .child
@@ -258,7 +262,8 @@ impl Owned {
             if remaining.is_zero() {
                 return Ok(false);
             }
-            sleep(remaining.min(Duration::from_millis(10))).await;
+            sleep(remaining.min(delay)).await;
+            delay = (delay * 2).min(Duration::from_millis(10));
         }
     }
 

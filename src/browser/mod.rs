@@ -288,7 +288,7 @@ struct ContextState {
 impl Drop for ContextState {
     fn drop(&mut self) {
         self.cancel.cancel();
-        if !self.close.started() {
+        if !self.close.started() && !self.browser.0.close.started() {
             on_drop(dispose(self.browser.clone(), self.id.clone()));
         }
     }

@@ -136,6 +136,8 @@ async fn filter(
 ) -> Result<FilterReport> {
     let mut stats = FilterReport::default();
     let cancel = page.cancellation();
+    // Cancelling the page must not interrupt an already claimed pause.
+    let decision = CancellationToken::new();
     loop {
         let lost = tap.lost.load(Ordering::Relaxed);
         if lost > 0 {
@@ -166,13 +168,7 @@ async fn filter(
         };
         let deadline = Deadline::after(page.timeout().min(Duration::from_secs(3)))?;
         page.conn()
-            .call(
-                Some(page.session()),
-                method,
-                params,
-                deadline,
-                &CancellationToken::new(),
-            )
+            .call(Some(page.session()), method, params, deadline, &decision)
             .await?;
         if block {
             stats.blocked += 1;

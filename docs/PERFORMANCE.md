@@ -1,9 +1,13 @@
-# Performance on the loopback workload
+# Umbrarum 1.0.0 performance on the loopback workload
 
 One **verified workflow** opens a fresh session, completes four requests,
 checks every byte of a 64 KiB POST response and closes the session. A
 separate server verifies the requests and cookies in order. The
 [benchmark protocol](../benchmarks/README.md) gives reproduction commands.
+
+The four requests send zero, one, one and two cookies respectively. The
+default capacity of 1,024 applies to the whole HTTP session. Only cookies
+eligible for the current request belong in its header.
 
 The [primary batches](performance.csv), [repeated-use samples](soak.csv)
 and [paired sampling checks](observer.csv) answer different questions.
@@ -115,6 +119,22 @@ differ, so throughput is reported separately.
   The stock executable came from the upstream release. Differences between
   these profiles also include build differences. The results do not
   isolate the cost of any one patch.
+
+## Choosing a calling pattern
+
+- If only some jobs need a browser, start with an HTTP session. Call
+  `HybridSession::from_http` when the job reaches its first browser step.
+  It opens a fresh context and keeps the HTTP jar. Choose the browser
+  and transfer cookies explicitly.
+- To read a list, wait for the rows you need and call `Locator::texts`
+  once. It returns the current matches in document order. An empty list
+  means nothing matched at the time of the call.
+- If you can process a large body incrementally, call `Response::chunk`
+  until it returns `None` and release each chunk as you go. The decoded
+  byte limit still applies across the full response.
+- For repeated HTTP/1.1 bursts to the same host, count new connections
+  after warmup before tuning `ClientBuilder::idle_pool`. Keeping more
+  connections idle can reduce reconnects at the cost of open sockets.
 
 ## Host and accounting
 

@@ -252,6 +252,31 @@ impl HttpSession {
     }
 }
 
+// The session always provides cancellation. Poll a second token only
+// when supplied. Pin the transport at the call site and this wrapper here
+// to keep the suspended request and body futures small.
+async fn run_http<T>(
+    deadline: crate::deadline::Deadline,
+    session: &CancellationToken,
+    request: Option<&CancellationToken>,
+    phase: &'static str,
+    work: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    let cancellable = async {
+        let Some(token) = request else {
+            return work.await;
+        };
+        tokio::select! {
+            biased;
+            _ = token.cancelled() => Err(Error::Cancelled(phase)),
+            result = work => result,
+        }
+    };
+    deadline
+        .run(session, phase, std::pin::pin!(cancellable))
+        .await
+}
+
 fn transport(phase: &'static str, proxy: bool, e: reqwest::Error) -> Error {
     if e.is_timeout() {
         return Error::Timeout(phase);
@@ -269,7 +294,10 @@ fn transport(phase: &'static str, proxy: bool, e: reqwest::Error) -> Error {
 }
 
 pub(crate) fn destination(text: &str) -> Result<Url> {
-    let mut url = Url::parse(text).map_err(|_| Error::Invalid("HTTP URL"))?;
+    validate_destination(Url::parse(text).map_err(|_| Error::Invalid("HTTP URL"))?)
+}
+
+fn validate_destination(mut url: Url) -> Result<Url> {
     if !matches!(url.scheme(), "http" | "https")
         || !url.username().is_empty()
         || url.password().is_some()

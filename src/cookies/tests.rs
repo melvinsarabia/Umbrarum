@@ -65,6 +65,39 @@ fn domain_scope_default_paths_and_equal_name_order() {
 }
 
 #[test]
+fn replacement_preserves_order_but_reinsertion_goes_last() {
+    let origin = url("https://example.org/a");
+    let mut jar = Jar::new(3);
+    assert!(receive(&mut jar, &origin, &["z=1", "a=2", "b=3", "z=4"]).is_empty());
+    assert_eq!(sent(&mut jar, origin.as_str()), "z=4; a=2; b=3");
+    assert_eq!(
+        receive(&mut jar, &origin, &["c=5"]),
+        [CookieIssue::Capacity]
+    );
+    assert!(receive(&mut jar, &origin, &["z=; Max-Age=0", "z=6"]).is_empty());
+    assert_eq!(sent(&mut jar, origin.as_str()), "a=2; b=3; z=6");
+}
+
+#[test]
+fn replacing_the_first_expiry_does_not_hide_later_expirations() {
+    let url = url("https://example.org/");
+    let mut jar = Jar::new(4);
+    for raw in ["a=1; Max-Age=1", "b=2; Max-Age=8", "a=3; Max-Age=10", "c=4"] {
+        let (key, attrs) = parse(raw, &url, &direct(&url), 1000).unwrap();
+        jar.put(key, Some(attrs));
+    }
+    jar.purge(1001);
+    assert_eq!(jar.entries.len(), 3);
+    let (key, attrs) = parse("d=5; Max-Age=1", &url, &direct(&url), 1001).unwrap();
+    jar.put(key, Some(attrs));
+    for (at, expected) in [(1002, 3), (1007, 3), (1008, 2), (1010, 1)] {
+        jar.purge(at);
+        assert_eq!(jar.entries.len(), expected, "at {at}");
+    }
+    assert_eq!(sent(&mut jar, url.as_str()), "c=4");
+}
+
+#[test]
 fn public_suffix_unrelated_and_ip_domains_are_rejected() {
     for (origin, scope) in [
         ("https://q.example.co.uk", "co.uk"),
@@ -184,10 +217,10 @@ fn redirect_site_chain_and_subresource_context_are_not_reset() {
         .is_empty()
     );
     let mut nav = direct(&first);
-    nav.redirected(&same, &Method::GET);
+    nav.redirected(&first, &same, &Method::GET);
     assert_eq!(jar.header(&same, &nav).unwrap().unwrap(), "s=1; l=2; n=3");
-    nav.redirected(&outside, &Method::GET);
-    nav.redirected(&first, &Method::GET);
+    nav.redirected(&same, &outside, &Method::GET);
+    nav.redirected(&outside, &first, &Method::GET);
     assert_eq!(jar.header(&first, &nav).unwrap().unwrap(), "l=2; n=3");
     let sub = Access::new(
         &first,

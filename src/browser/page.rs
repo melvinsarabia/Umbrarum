@@ -41,7 +41,10 @@ struct PageState {
 impl Drop for PageState {
     fn drop(&mut self) {
         self.cancel.cancel();
-        if !self.close.started() {
+        if !self.close.started()
+            && !self.context.0.close.started()
+            && !self.context.0.browser.0.close.started()
+        {
             on_drop(close_target(self.context.clone(), self.target.clone()));
         }
     }
@@ -105,25 +108,25 @@ impl Page {
                 return Err(e);
             }
         };
-        // The caller holds the context and browser creation guards. Re-entering
-        // either RwLock via Page::close here can deadlock behind a queued close.
-        for (method, params) in [
-            ("Page.enable", json!({})),
-            ("Runtime.enable", json!({})),
-            (
+        // These domains are independent on the new blank target. Queue them
+        // in order and wait for all three acknowledgements before exposing it.
+        let enable =
+            |method, params| conn.call(Some(&session.id), method, params, deadline, &cancel);
+        if let Err(e) = tokio::try_join!(
+            biased;
+            enable("Page.enable", json!({})),
+            enable("Runtime.enable", json!({})),
+            enable(
                 "Network.enable",
                 json!({"maxTotalBufferSize":100<<20,
                 "maxResourceBufferSize":10<<20,"maxPostDataSize":1<<20}),
             ),
-        ] {
-            if let Err(e) = conn
-                .call(Some(&session.id), method, params, deadline, &cancel)
-                .await
-            {
-                conn.cleanup("Target.closeTarget", json!({"targetId":target}))
-                    .await?;
-                return Err(e);
-            }
+        ) {
+            // The caller holds both creation guards. Re-entering either
+            // RwLock via Page::close can deadlock behind a queued close.
+            conn.cleanup("Target.closeTarget", json!({"targetId":target}))
+                .await?;
+            return Err(e);
         }
         Ok(Self(Arc::new(PageState {
             context,
@@ -357,17 +360,21 @@ impl Page {
             .await
     }
 
+    async fn poll_delay(&self, deadline: Deadline) -> Result<()> {
+        deadline
+            .run(&self.0.cancel, "page condition", async {
+                sleep(Duration::from_millis(25)).await;
+                Ok(())
+            })
+            .await
+    }
+
     async fn wait_expression(&self, expression: &str, deadline: Deadline) -> Result<()> {
         loop {
             if self.eval::<bool>(expression, deadline).await? {
                 return Ok(());
             }
-            deadline
-                .run(&self.0.cancel, "page condition", async {
-                    sleep(Duration::from_millis(25)).await;
-                    Ok(())
-                })
-                .await?;
+            self.poll_delay(deadline).await?;
         }
     }
 
@@ -571,18 +578,18 @@ impl Locator {
 
     async fn first<T: DeserializeOwned>(&self, op: &str, arg: &str) -> Result<T> {
         let deadline = self.page.deadline()?;
-        self.page
-            .wait_expression(
-                &invocation("s=>!!document.querySelector(s)", &self.selector)?,
-                deadline,
-            )
-            .await?;
-        let js = format!(
-            "a=>{{const e=document.querySelector(a[0]);if(!e)throw new Error('stale node');{op}}}"
-        );
-        self.page
-            .eval(&invocation(&js, &[&self.selector, arg])?, deadline)
-            .await
+        // Re-resolve on each poll. Only an empty array proves the operation
+        // never ran. A missing attribute or a completed action returns [null].
+        let js = format!("a=>{{const e=document.querySelector(a[0]);if(!e)return [];{op}}}");
+        let expression = invocation(&js, &[&self.selector, arg])?;
+        loop {
+            let mut values: Vec<T> = self.page.eval(&expression, deadline).await?;
+            match values.len() {
+                0 => self.page.poll_delay(deadline).await?,
+                1 => return Ok(values.remove(0)),
+                _ => return Err(Error::Evaluation),
+            }
+        }
     }
 
     /// Text content of the first matching element.
@@ -590,7 +597,7 @@ impl Locator {
     /// # Errors
     /// Reports invalid, stale or missing elements and evaluation failures.
     pub async fn text(&self) -> Result<String> {
-        self.first("return e.textContent", "").await
+        self.first("return [e.textContent]", "").await
     }
 
     /// Outer HTML of the first matching element.
@@ -598,7 +605,7 @@ impl Locator {
     /// # Errors
     /// Reports invalid, stale or missing elements and evaluation failures.
     pub async fn html(&self) -> Result<String> {
-        self.first("return e.outerHTML", "").await
+        self.first("return [e.outerHTML]", "").await
     }
 
     /// Attribute on the first match, or `None` if the attribute is absent.
@@ -606,7 +613,7 @@ impl Locator {
     /// # Errors
     /// Reports invalid, stale or missing elements and evaluation failures.
     pub async fn attribute(&self, name: &str) -> Result<Option<String>> {
-        self.first("return e.getAttribute(a[1])", name).await
+        self.first("return [e.getAttribute(a[1])]", name).await
     }
 
     /// Invoke the first enabled element's DOM click exactly once.
@@ -615,7 +622,7 @@ impl Locator {
     /// Reports disabled or missing elements, evaluation failure and uncertain outcomes.
     pub async fn click(&self) -> Result<()> {
         self.first(
-            "if(e.disabled||!e.click)throw new Error('disabled');e.click();return null",
+            "if(e.disabled||!e.click)throw new Error('disabled');e.click();return [null]",
             "",
         )
         .await
@@ -626,6 +633,6 @@ impl Locator {
     /// # Errors
     /// Reports non-editable or missing elements and failed value verification.
     pub async fn fill(&self, value: &str) -> Result<()> {
-        self.first("if(e.disabled||e.readOnly||!('value' in e))throw new Error('not editable');e.value=a[1];e.dispatchEvent(new Event('input',{bubbles:true}));e.dispatchEvent(new Event('change',{bubbles:true}));if(e.value!==a[1])throw new Error('value rejected');return null",value).await
+        self.first("if(e.disabled||e.readOnly||!('value' in e))throw new Error('not editable');e.value=a[1];e.dispatchEvent(new Event('input',{bubbles:true}));e.dispatchEvent(new Event('change',{bubbles:true}));if(e.value!==a[1])throw new Error('value rejected');return [null]",value).await
     }
 }

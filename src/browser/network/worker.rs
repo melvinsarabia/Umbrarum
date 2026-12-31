@@ -73,30 +73,50 @@ pub(super) fn payload(req: &Value, method: &Method, selection: Selection) -> Cap
     }
 }
 
-pub(super) fn request(page: &Page, params: &Value, key: &str, hop: u32) -> Option<NetworkRequest> {
-    let req = &params["request"];
-    let method = Method::from_bytes(req["method"].as_str()?.as_bytes()).ok()?;
-    let mut fields = headers(&req["headers"]);
-    if fields.value().is_some_and(HeaderMap::is_empty) && page.engine() == Engine::Obscura {
-        fields = Captured::Unavailable(if page.selection().obscura_extension {
-            Missing::NotReported
-        } else {
-            Missing::Unsupported
-        });
+// Parse the same canonical identity for live events and filtered captures.
+// Headers and uploads are only decoded after a capture reserves its budget.
+pub(super) struct RequestHead<'a> {
+    params: &'a Value,
+    method: Method,
+    url: Url,
+    resource: &'a str,
+}
+
+impl<'a> RequestHead<'a> {
+    pub(super) fn parse(params: &'a Value) -> Option<Self> {
+        let req = &params["request"];
+        Some(Self {
+            params,
+            method: Method::from_bytes(req["method"].as_str()?.as_bytes()).ok()?,
+            url: Url::parse(req["url"].as_str()?).ok()?,
+            resource: params["type"].as_str().unwrap_or("Other"),
+        })
     }
-    Some(NetworkRequest {
-        owner: page.identity().clone(),
-        id: key.into(),
-        target: page.target().into(),
-        session: page.session().into(),
-        redirect_step: hop,
-        timestamp: timestamp(params),
-        url: Url::parse(req["url"].as_str()?).ok()?,
-        resource_type: params["type"].as_str().unwrap_or("Other").to_owned(),
-        headers: fields,
-        post_data: payload(req, &method, page.selection()),
-        method,
-    })
+
+    pub(super) fn capture(self, page: &Page, key: &str, hop: u32) -> NetworkRequest {
+        let req = &self.params["request"];
+        let mut fields = headers(&req["headers"]);
+        if fields.value().is_some_and(HeaderMap::is_empty) && page.engine() == Engine::Obscura {
+            fields = Captured::Unavailable(if page.selection().obscura_extension {
+                Missing::NotReported
+            } else {
+                Missing::Unsupported
+            });
+        }
+        NetworkRequest {
+            owner: page.identity().clone(),
+            id: key.into(),
+            target: page.target().into(),
+            session: page.session().into(),
+            redirect_step: hop,
+            timestamp: timestamp(self.params),
+            url: self.url,
+            resource_type: self.resource.to_owned(),
+            headers: fields,
+            post_data: payload(req, &self.method, page.selection()),
+            method: self.method,
+        }
+    }
 }
 
 pub(super) fn response(info: &Value) -> Option<NetworkResponse> {
@@ -261,11 +281,11 @@ impl Observer {
                     self.lost();
                     return;
                 };
-                let Some(req) = request(&self.page, p, key, hop) else {
+                let Some(head) = RequestHead::parse(p) else {
                     self.lost();
                     return;
                 };
-                if !self.config.matches(&req) {
+                if !self.config.matches(&head.url, &head.method, head.resource) {
                     return;
                 }
                 self.stats.matched.fetch_add(1, Ordering::Relaxed);
@@ -279,13 +299,13 @@ impl Observer {
                     self.lost();
                     return;
                 }
-                let exchange = Exchange {
-                    request: req,
+                let exchange = Box::new(Exchange {
+                    request: head.capture(&self.page, key, hop),
                     response: None,
                     terminal: Terminal::Unfinished,
                     elapsed: None,
                     body: Captured::Unavailable(Missing::Unfinished),
-                };
+                });
                 self.pending.insert(
                     key.into(),
                     Item {
@@ -307,8 +327,10 @@ impl Observer {
                     return;
                 }
                 item.response_seen = true;
-                if let Some(resource) = p["type"].as_str() {
-                    item.exchange.request.resource_type = resource.into();
+                if let Some(resource) = p["type"].as_str()
+                    && resource != item.exchange.request.resource_type
+                {
+                    resource.clone_into(&mut item.exchange.request.resource_type);
                 }
                 item.exchange.response = response(&p["response"]);
             }
