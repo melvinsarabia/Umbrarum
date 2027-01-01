@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>Async HTTP requests and browser automation&nbsp;in&nbsp;Rust</strong><br>
-  Native support for <a href="https://github.com/h4ckf0r0day/obscura">Obscura</a> and Chrome
+  Native support for <a href="https://github.com/h4ckf0r0day/obscura">Obscura</a>
 </p>
 
 <p align="center">
