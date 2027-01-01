@@ -7,6 +7,21 @@ use bytes::BytesMut;
 use serde::de::DeserializeOwned;
 use std::time::{Duration, SystemTime};
 
+// A peer can overstate Content-Length. Wait for substantial data before
+// reserving ahead, never exceed the remaining budget and keep speculative
+// allocation bounded. Unknown and larger bodies retain incremental growth.
+fn collection_capacity(buffered: usize, budget: usize, remaining: Option<u64>) -> usize {
+    const MAX_RESERVE: usize = 1024 * 1024;
+    let Some(more) = remaining.and_then(|n| usize::try_from(n).ok()) else {
+        return buffered;
+    };
+    if buffered >= 32 * 1024 && more <= budget && more <= MAX_RESERVE {
+        buffered + more
+    } else {
+        buffered
+    }
+}
+
 /// A followed redirect. The final destination is available on [`Response::url`].
 #[derive(Clone)]
 #[non_exhaustive]
@@ -29,6 +44,7 @@ pub struct Response {
     pub(super) issues: Vec<CookieIssue>,
     pub(super) url: Url,
     pub(super) status: StatusCode,
+    pub(super) version: crate::Version,
     pub(super) elapsed: Duration,
     pub(super) deadline: Deadline,
     pub(super) session: CancellationToken,
@@ -42,6 +58,14 @@ impl Response {
     /// Final HTTP status, including unsuccessful codes.
     pub fn status(&self) -> StatusCode {
         self.status
+    }
+
+    /// HTTP version of the final response, including after the stream ends.
+    ///
+    /// This describes the client's connection to its peer. An intermediary
+    /// may have used a different protocol for the next hop.
+    pub fn version(&self) -> crate::Version {
+        self.version
     }
 
     /// Final URL after all followed redirects.
@@ -152,7 +176,14 @@ impl Response {
         let Some(second) = self.chunk().await? else {
             return Ok(first);
         };
-        let mut output = BytesMut::with_capacity(first.len() + second.len());
+        let capacity = collection_capacity(
+            first.len() + second.len(),
+            self.limit - self.read,
+            self.inner
+                .as_ref()
+                .and_then(reqwest::Response::content_length),
+        );
+        let mut output = BytesMut::with_capacity(capacity);
         output.extend_from_slice(&first);
         output.extend_from_slice(&second);
         while let Some(bytes) = self.chunk().await? {
@@ -175,5 +206,26 @@ impl Response {
     /// Propagates [`Self::bytes`] errors and rejects invalid or mismatched JSON.
     pub async fn json<T: DeserializeOwned>(self) -> Result<T> {
         serde_json::from_slice(&self.bytes().await?).map_err(|_| Error::Decode("JSON"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::collection_capacity;
+
+    #[test]
+    fn reservation_requires_a_bounded_hint_and_sufficient_data() {
+        let chunk = 32 * 1024;
+        let cap = 1024 * 1024;
+        assert_eq!(collection_capacity(chunk, 17, Some(17)), chunk + 17);
+        assert_eq!(collection_capacity(chunk, 16, Some(17)), chunk);
+        assert_eq!(collection_capacity(chunk - 1, 17, Some(17)), chunk - 1);
+        assert_eq!(
+            collection_capacity(chunk, cap, Some(cap as u64)),
+            chunk + cap
+        );
+        for hint in [None, Some(cap as u64 + 1), Some(u64::MAX)] {
+            assert_eq!(collection_capacity(chunk, usize::MAX - chunk, hint), chunk);
+        }
     }
 }

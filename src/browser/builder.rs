@@ -1,9 +1,12 @@
-use super::{Browser, cdp::Connection, process::Owned};
+use super::{Browser, WindowSize, cdp::Connection, chrome::ChromeLaunch, process::Owned};
 use crate::{CancellationToken, Error, Result, Url, deadline::Deadline};
 use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
+
+#[cfg(test)]
+mod tests;
 
 /// Browser engine supplied by the caller. A CDP product string alone is ambiguous.
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
@@ -41,6 +44,12 @@ pub enum Capability {
     RedirectEvents,
     /// A response-body budget up to this many decoded bytes.
     ResponseBytes(usize),
+    /// Reading and setting a page's browser window bounds.
+    WindowBounds,
+    /// Capturing a page screenshot.
+    Screenshot,
+    /// Requesting a JavaScript garbage collection on a page's renderer.
+    GarbageCollection,
 }
 
 impl Capability {
@@ -55,6 +64,9 @@ impl Capability {
             Self::EarlyRequestEvents => "request events before response",
             Self::RedirectEvents => "intermediate redirect events",
             Self::ResponseBytes(_) => "response size",
+            Self::WindowBounds => "browser window bounds",
+            Self::Screenshot => "page screenshots",
+            Self::GarbageCollection => "JavaScript garbage collection",
         }
     }
 }
@@ -136,6 +148,7 @@ impl Selection {
 pub struct BrowserBuilder {
     obscura: Option<PathBuf>,
     chrome: Option<PathBuf>,
+    pub(super) chrome_launch: ChromeLaunch,
     pin: Option<Engine>,
     requirements: Vec<Capability>,
     endpoint: Option<(Engine, String)>,
@@ -153,6 +166,7 @@ impl Default for BrowserBuilder {
         Self {
             obscura: None,
             chrome: None,
+            chrome_launch: ChromeLaunch::default(),
             pin: None,
             requirements: vec![],
             endpoint: None,
@@ -168,6 +182,27 @@ impl Default for BrowserBuilder {
 }
 
 impl BrowserBuilder {
+    /// Look for an installed Chrome executable without launching it.
+    ///
+    /// An explicit [`Self::executable`] for Chrome wins. Otherwise an absolute
+    /// `CHROME` override takes precedence over the standard Google Chrome
+    /// installation locations on Windows, Linux and macOS. No PATH search,
+    /// download or connection to a running browser occurs. Use only trusted
+    /// environment settings. Discovery does not pin the selected engine.
+    ///
+    /// # Errors
+    /// Returns [`Error::Invalid`] for an attachment, an unusable override or
+    /// a missing installation. A bad override never falls back to another file.
+    pub fn discover_chrome(mut self) -> Result<Self> {
+        if self.endpoint.is_some() {
+            return Err(Error::Invalid("mixed attach and launch settings"));
+        }
+        if self.chrome.is_none() {
+            self.chrome = Some(super::chrome::discover()?);
+        }
+        Ok(self)
+    }
+
     /// Supply an executable. Setting both permits selection before startup.
     pub fn executable(mut self, engine: Engine, path: impl AsRef<Path>) -> Self {
         let slot = match engine {
@@ -230,6 +265,86 @@ impl BrowserBuilder {
         self
     }
 
+    /// Set whether to launch owned Chrome without a visible window.
+    ///
+    /// Chrome launches headless by default. Calling this method requires an
+    /// owned Chrome process. Pass `false` to use the host's graphical session.
+    ///
+    /// # Examples
+    /// ```
+    /// use umbrarum::{Browser, Engine, Result};
+    ///
+    /// # fn main() -> Result<()> {
+    /// let plan = Browser::builder()
+    ///     .executable(Engine::Chrome, "chrome")
+    ///     .chrome_headless(false)
+    ///     .chrome_window_size(1366, 768)
+    ///     .chrome_args(["--lang=en-US", "--force-device-scale-factor=1.5"]);
+    /// assert_eq!(plan.select()?.engine, Engine::Chrome);
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[doc(alias = "headed")]
+    pub fn chrome_headless(mut self, enabled: bool) -> Self {
+        self.chrome_launch.headless = Some(enabled);
+        self
+    }
+
+    /// Control the initial blank window of an owned Chrome process.
+    ///
+    /// By default Chrome starts with `about:blank`. Pass `false` to start
+    /// without that window and let [`crate::Context::new_page`] open the first
+    /// tab in its own isolated context. In this mode closing the last window
+    /// can also end Chrome. This setting never closes an existing tab.
+    pub fn chrome_startup_window(mut self, enabled: bool) -> Self {
+        self.chrome_launch.startup_window = Some(enabled);
+        self
+    }
+
+    /// Append one trusted switch for an owned Chrome launch.
+    ///
+    /// Use the form `--switch` or `--switch=value`, such as `--lang=en-US`.
+    /// Start the name with a lowercase ASCII letter and use only lowercase
+    /// ASCII letters, digits, and hyphens. Values can contain spaces.
+    /// Double quotes and control characters are rejected. Each switch is
+    /// passed as a single process argument. The combined limit is 64
+    /// switches and 8,192 UTF-8 bytes. Configuration errors are reported
+    /// by [`Self::select`] and [`Self::connect`].
+    ///
+    /// On Windows, use a Chrome executable with an `.exe` suffix or no suffix.
+    /// Umbrarum reserves switches for profiles, debugging, headless mode,
+    /// window sizing, process startup, and the initial page. Examples include
+    /// `--user-data-dir`, `--remote-debugging-port`, `--headless`,
+    /// `--window-size`, `--type`, and `--app`. Use only switches you trust
+    /// to run locally. They can change Chrome's security and network behavior.
+    /// Keep secrets out of arguments because other software on the host may
+    /// inspect them.
+    pub fn chrome_arg(self, argument: impl AsRef<str>) -> Self {
+        self.chrome_args(std::iter::once(argument))
+    }
+
+    /// Append trusted switches for an owned Chrome launch in iterator order.
+    ///
+    /// The syntax and combined limits from [`Self::chrome_arg`] apply across
+    /// calls. The iterator stops at the first invalid or excess switch.
+    pub fn chrome_args(mut self, arguments: impl IntoIterator<Item = impl AsRef<str>>) -> Self {
+        self.chrome_launch.extend(arguments);
+        self
+    }
+
+    /// Request Chrome's initial outer window size.
+    ///
+    /// Width and height are device-independent pixels. Each must be in
+    /// `1..=131_072` and their product must be at most `268_435_456`.
+    /// [`Self::select`] and [`Self::connect`] reject invalid sizes. Chrome
+    /// and the desktop environment determine the final window bounds.
+    /// Use [`crate::Page::window_size`] to read the observed dimensions, or
+    /// [`crate::Page::set_window_size`] to resize the window for a specific tab.
+    pub fn chrome_window_size(mut self, width: u32, height: u32) -> Self {
+        self.chrome_launch.window_size = Some(WindowSize { width, height });
+        self
+    }
+
     fn profile(&self, engine: Engine, reason: &'static str) -> Selection {
         let obscura = engine == Engine::Obscura;
         Selection {
@@ -264,9 +379,11 @@ impl BrowserBuilder {
 
     /// Resolve the requested profile without performing any I/O.
     ///
+    /// A Chrome launch option requires an owned Chrome executable.
+    ///
     /// # Errors
     /// Returns [`Error::Unsupported`] for unavailable requirements or
-    /// [`Error::Invalid`] for contradictory or missing configuration.
+    /// [`Error::Invalid`] for malformed, contradictory, or missing configuration.
     pub fn select(&self) -> Result<Selection> {
         if self
             .body_limit
@@ -277,10 +394,13 @@ impl BrowserBuilder {
         if self.body_limit.is_some() && self.endpoint.is_some() {
             return Err(Error::Invalid("attached response cache settings"));
         }
+        self.chrome_launch.validate(self.chrome.as_deref())?;
+        let requires_chrome = self.chrome_launch.is_configured();
         let (engine, reason) = if let Some((engine, _)) = self.endpoint.as_ref() {
             if self.pin.is_some_and(|pin| pin != *engine)
                 || self.chrome.is_some()
                 || self.obscura.is_some()
+                || requires_chrome
             {
                 return Err(Error::Invalid("mixed attach and launch settings"));
             }
@@ -288,6 +408,7 @@ impl BrowserBuilder {
         } else if let Some(pin) = self.pin {
             (pin, "pinned by caller")
         } else if self.obscura.is_some()
+            && !requires_chrome
             && self
                 .requirements
                 .iter()
@@ -308,6 +429,11 @@ impl BrowserBuilder {
         } else {
             return Err(Error::Invalid("missing browser executable or endpoint"));
         };
+        if requires_chrome && engine != Engine::Chrome {
+            return Err(Error::Unsupported(
+                "Chrome launch settings require owned Chrome",
+            ));
+        }
         let selection = self.profile(engine, reason);
         for &cap in &self.requirements {
             selection.require(cap)?;
@@ -371,6 +497,7 @@ impl BrowserBuilder {
                 path,
                 self.token.as_deref(),
                 self.private,
+                &self.chrome_launch,
             )?);
         }
         let started = deadline

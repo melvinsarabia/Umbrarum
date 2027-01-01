@@ -32,7 +32,7 @@ pub(super) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn disconnected() -> Error {
+pub(super) fn disconnected() -> Error {
     Error::Transport {
         phase: "CDP",
         kind: Failure::Disconnected,
@@ -94,6 +94,7 @@ struct Listener {
 
 struct Routes {
     cancel: CancellationToken,
+    closed: CancellationToken,
     listeners: HashMap<u64, Listener>,
 }
 
@@ -195,9 +196,12 @@ impl State {
         let params = &message["params"];
         if method == "Target.detachedFromTarget" {
             if let Some(session) = params["sessionId"].as_str() {
-                let cancel = lock(&self.sessions).get(session).map(|s| s.cancel.clone());
-                if let Some(token) = cancel {
-                    token.cancel();
+                let signals = lock(&self.sessions)
+                    .get(session)
+                    .map(|s| (s.cancel.clone(), s.closed.clone()));
+                if let Some((cancel, closed)) = signals {
+                    closed.cancel();
+                    cancel.cancel();
                 }
                 if let Some(routes) = lock(&self.sessions).get_mut(session) {
                     routes.listeners.clear();
@@ -274,6 +278,7 @@ pub(super) struct Connection(Arc<Channel>);
 pub(super) struct Session {
     state: Weak<State>,
     pub id: String,
+    pub closed: CancellationToken,
 }
 
 impl Drop for Session {
@@ -444,7 +449,16 @@ impl Connection {
         ))
     }
 
-    pub fn session(&self, id: String, cancel: &CancellationToken) -> Result<Session> {
+    pub async fn wait_disconnected(&self) {
+        self.0.state.stopped.cancelled().await;
+    }
+
+    pub fn session(
+        &self,
+        id: String,
+        cancel: &CancellationToken,
+        closed: CancellationToken,
+    ) -> Result<Session> {
         let state = &self.0.state;
         let mut sessions = lock(&state.sessions);
         if state.stopped.is_cancelled() {
@@ -457,12 +471,14 @@ impl Connection {
             id.clone(),
             Routes {
                 cancel: cancel.clone(),
+                closed: closed.clone(),
                 listeners: HashMap::new(),
             },
         );
         Ok(Session {
             state: Arc::downgrade(state),
             id,
+            closed,
         })
     }
 
@@ -568,6 +584,7 @@ impl Connection {
             method,
             "Runtime.evaluate"
                 | "Runtime.callFunctionOn"
+                | "HeapProfiler.collectGarbage"
                 | "Page.navigate"
                 | "Page.reload"
                 | "Network.setCookies"
@@ -584,6 +601,7 @@ impl Connection {
                 | "Fetch.enable"
                 | "Fetch.disable"
                 | "Emulation.setTimezoneOverride"
+                | "Browser.setWindowBounds"
                 | "Network.setBlockedURLs"
         );
         result.map_err(|e| {

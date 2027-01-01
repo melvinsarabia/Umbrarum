@@ -2,6 +2,108 @@ use super::*;
 use crate::{Browser, CancellationToken, browser::cdp::lock};
 use std::{path::PathBuf, time::Instant};
 
+#[test]
+fn chrome_defaults_to_headless_with_a_managed_profile_and_loopback_endpoint() -> Result<()> {
+    let executable = Path::new("chrome.exe");
+    let builder = Browser::builder().executable(Engine::Chrome, executable);
+    let (command, profile) = Owned::prepare(
+        builder.select()?,
+        executable,
+        None,
+        false,
+        &builder.chrome_launch,
+    )?;
+    let mut profile_arg = std::ffi::OsString::from("--user-data-dir=");
+    profile_arg.push(profile.path());
+    let mut args = command.as_std().get_args();
+    assert_eq!(args.next(), Some(profile_arg.as_os_str()));
+    assert!(args.eq([
+        "--headless",
+        "--remote-debugging-port=0",
+        "--remote-debugging-address=127.0.0.1",
+        "--no-default-browser-check",
+        "--no-first-run",
+        "--disable-background-networking",
+        "--disable-component-update",
+        "--disable-default-apps",
+        "--disable-sync",
+        "--disable-extensions",
+        "--disable-breakpad",
+        "about:blank",
+    ]));
+    Ok(())
+}
+
+#[test]
+fn an_owned_launch_can_omit_the_blank_startup_target() -> Result<()> {
+    let executable = Path::new("chrome.exe");
+    let builder = Browser::builder()
+        .executable(Engine::Chrome, executable)
+        .chrome_headless(false)
+        .chrome_startup_window(false);
+    let (command, _profile) = Owned::prepare(
+        builder.select()?,
+        executable,
+        None,
+        false,
+        &builder.chrome_launch,
+    )?;
+    assert_eq!(
+        command
+            .as_std()
+            .get_args()
+            .filter(|arg| *arg == "--no-startup-window")
+            .count(),
+        1
+    );
+    assert!(
+        !command
+            .as_std()
+            .get_args()
+            .any(|arg| arg == "about:blank" || arg == "--headless")
+    );
+    Ok(())
+}
+
+#[test]
+fn chrome_launch_passes_size_and_preserves_ordered_switch_arguments() -> Result<()> {
+    let executable = Path::new("chrome.exe");
+    let builder = Browser::builder()
+        .executable(Engine::Chrome, executable)
+        .chrome_headless(false)
+        .chrome_window_size(1200, 800)
+        .chrome_arg("--lang=en-US")
+        .chrome_args([
+            "--force-device-scale-factor=1.5",
+            "--no-proxy-server",
+            "--disable-gpu",
+            "--custom-switch=value with spaces",
+        ]);
+    let (command, _profile) = Owned::prepare(
+        builder.select()?,
+        executable,
+        None,
+        false,
+        &builder.chrome_launch,
+    )?;
+    let args: Vec<_> = command.as_std().get_args().collect();
+    assert!(args.iter().all(|argument| *argument != "--headless"));
+    assert!(args.contains(&std::ffi::OsStr::new("--remote-debugging-port=0")));
+    assert!(args.contains(&std::ffi::OsStr::new(
+        "--remote-debugging-address=127.0.0.1"
+    )));
+    assert!(args[args.len() - 7..].iter().copied().eq([
+        "--window-size=1200,800",
+        "--lang=en-US",
+        "--force-device-scale-factor=1.5",
+        "--no-proxy-server",
+        "--disable-gpu",
+        "--custom-switch=value with spaces",
+        "about:blank",
+    ]));
+    Ok(())
+}
+
 fn binary(engine: Engine) -> PathBuf {
     std::env::var_os(if engine == Engine::Chrome {
         "CHROME"
@@ -103,6 +205,7 @@ fn lifecycle(engine: Engine) -> Result<()> {
             &binary(engine),
             Some("disposable-test-credential-93856"),
             false,
+            &ChromeLaunch::default(),
         )?;
         let starting = Identity::new(&child);
         child.stop(false).await?;
@@ -138,6 +241,22 @@ fn lifecycle(engine: Engine) -> Result<()> {
 fn chrome_process_lifecycle() -> Result<()> {
     lifecycle(Engine::Chrome)
 }
+
+#[tokio::test]
+#[ignore = "requires CHROME and a graphical desktop"]
+async fn chrome_headed_process_and_profile_are_reaped() -> Result<()> {
+    let owner = launch(Engine::Chrome)
+        .chrome_headless(false)
+        .connect()
+        .await?;
+    let identity = Identity::of(&owner);
+    let page = owner.new_context().await?.new_page().await?;
+    owner.close().await?;
+    identity.assert_reaped();
+    assert!(page.cancellation().is_cancelled());
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires OBSCURA"]
 fn obscura_process_lifecycle() -> Result<()> {

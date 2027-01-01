@@ -251,10 +251,53 @@ async fn cookie_attributes_and_site_context() -> umbrarum::Result<()> {
 }
 
 #[tokio::test]
+async fn buffered_reads_check_the_actual_body_even_with_a_length_hint() -> umbrarum::Result<()> {
+    const SIZE: usize = 256 * 1024 + 19;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/body", listener.local_addr().unwrap());
+    let site = tokio::spawn(async move {
+        for length in [SIZE, SIZE, SIZE + 1] {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                assert!(request.len() < 8192);
+                request.push(socket.read_u8().await.unwrap());
+            }
+            let head =
+                format!("HTTP/1.1 200 OK\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n");
+            socket.write_all(head.as_bytes()).await.unwrap();
+            socket.write_all(&vec![b'a'; SIZE]).await.unwrap();
+            socket.shutdown().await.unwrap();
+        }
+    });
+    let session = Client::new()?.session();
+    let request = || session.get(&url).timeout(Duration::from_secs(5));
+    let mut partial = request().byte_limit(SIZE).send().await?;
+    let prefix = partial.chunk().await?.unwrap();
+    let rest = partial.bytes().await?;
+    assert_eq!(prefix.len() + rest.len(), SIZE);
+    assert!(prefix.iter().chain(&rest).all(|&b| b == b'a'));
+    assert!(matches!(
+        request().byte_limit(SIZE - 1).send().await?.bytes().await,
+        Err(Error::Limit { limit, .. }) if limit == SIZE - 1
+    ));
+    assert!(matches!(
+        request().send().await?.bytes().await,
+        Err(Error::Transport { .. })
+    ));
+    tokio::time::timeout(Duration::from_secs(5), site)
+        .await
+        .unwrap()
+        .unwrap();
+    Ok(())
+}
+
+#[tokio::test]
 async fn streaming_early_stop_limits_and_deadline() -> umbrarum::Result<()> {
     let site = Site::start().await;
     let s = Client::new()?.session();
     let mut r = s.get(site.url("/stream")).send().await?;
+    assert_eq!(r.version(), umbrarum::Version::HTTP_11);
     assert_eq!(r.chunk().await?.unwrap(), "prefix");
     assert_eq!(r.bytes_read(), 6);
     drop(r);
@@ -508,13 +551,8 @@ fn empty_or_invalid_private_root_fails_during_configuration() {
     }
 }
 
-#[tokio::test]
-async fn tls_checks_trust_and_secure_cookie_scope() -> umbrarum::Result<()> {
-    use tokio_rustls::{
-        TlsAcceptor,
-        rustls::{ServerConfig, pki_types::PrivatePkcs8KeyDer},
-    };
-    let site = Site::start().await;
+fn local_tls() -> (tokio_rustls::rustls::ServerConfig, String) {
+    use tokio_rustls::rustls::{ServerConfig, pki_types::PrivatePkcs8KeyDer};
     let keys = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
     #[expect(
         deprecated,
@@ -530,7 +568,14 @@ async fn tls_checks_trust_and_secure_cookie_scope() -> umbrarum::Result<()> {
             PrivatePkcs8KeyDer::from(keys.signing_key.serialize_der()).into(),
         )
         .unwrap();
-    let acceptor = TlsAcceptor::from(Arc::new(config));
+    (config, keys.cert.pem())
+}
+
+#[tokio::test]
+async fn tls_checks_trust_and_secure_cookie_scope() -> umbrarum::Result<()> {
+    let site = Site::start().await;
+    let (config, root) = local_tls();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("https://{}/", listener.local_addr().unwrap());
     let task = tokio::spawn(async move {
@@ -551,7 +596,7 @@ async fn tls_checks_trust_and_secure_cookie_scope() -> umbrarum::Result<()> {
     assert!(Client::new()?.session().get(&url).send().await.is_err());
     let unrelated = rcgen::generate_simple_self_signed(vec!["another.invalid".into()]).unwrap();
     let s = Client::builder()
-        .add_root_pem(format!("{}{}", unrelated.cert.pem(), keys.cert.pem()))
+        .add_root_pem(format!("{}{root}", unrelated.cert.pem()))
         .build()?
         .session();
     for _ in 0..2 {
@@ -560,4 +605,98 @@ async fn tls_checks_trust_and_secure_cookie_scope() -> umbrarum::Result<()> {
     assert_eq!(s.get(site.url("/check")).send().await?.text().await?, "");
     task.await.unwrap();
     Ok(())
+}
+
+#[tokio::test]
+async fn https_multiplexes_isolated_sessions_and_preserves_the_response_version()
+-> umbrarum::Result<()> {
+    use http::{Response, Version, header};
+    const SIZE: usize = 128 * 1024 + 7;
+    let (mut config, root) = local_tls();
+    config.alpn_protocols = vec![b"h2".to_vec()];
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("https://{}", socket.local_addr().unwrap());
+    let (finished, done) = tokio::sync::oneshot::channel();
+    let server = async {
+        let (tcp, _) = socket.accept().await.unwrap();
+        let tls = acceptor.accept(tcp).await.unwrap();
+        assert_eq!(tls.get_ref().1.alpn_protocol(), Some(&b"h2"[..]));
+        let mut conn = h2::server::handshake(tls).await.unwrap();
+        let (seed, mut reply) = conn.accept().await.unwrap().unwrap();
+        assert_eq!(seed.uri().path(), "/seed");
+        let headers = Response::builder()
+            .header(header::SET_COOKIE, "sid=one; Path=/; Secure; HttpOnly")
+            .body(())
+            .unwrap();
+        reply.send_response(headers, true).unwrap();
+
+        // Neither response can start until both requests arrive on this socket.
+        let mut pending = Vec::new();
+        for _ in 0..2 {
+            let (req, stream) = conn.accept().await.unwrap().unwrap();
+            let cookie = req.headers().get(header::COOKIE);
+            let byte = match req.uri().path() {
+                "/one" => {
+                    assert_eq!(cookie.unwrap(), "sid=one");
+                    b'a'
+                }
+                "/two" => {
+                    assert!(cookie.is_none());
+                    b'b'
+                }
+                path => panic!("unexpected path {path}"),
+            };
+            pending.push((stream, byte));
+        }
+        assert_ne!(pending[0].1, pending[1].1);
+        for (mut stream, byte) in pending {
+            let headers = Response::builder()
+                .header(header::CONTENT_LENGTH, SIZE)
+                .body(())
+                .unwrap();
+            stream
+                .send_response(headers, false)
+                .unwrap()
+                .send_data(vec![byte; SIZE].into(), true)
+                .unwrap();
+        }
+        tokio::select! {
+            biased;
+            result = done => result.unwrap(),
+            _ = conn.accept() => panic!("unexpected stream or early disconnect"),
+            _ = socket.accept() => panic!("unexpected second connection"),
+        }
+    };
+    let client = async {
+        let transport = Client::builder().add_root_pem(root).build()?;
+        let first = transport.session();
+        let second = transport.session();
+        let seed = first.get(format!("{origin}/seed")).send().await?;
+        assert!(seed.cookie_issues().is_empty());
+        assert!(seed.bytes().await?.is_empty());
+        let (a, mut b) = tokio::try_join!(
+            first.get(format!("{origin}/one")).byte_limit(SIZE).send(),
+            second.get(format!("{origin}/two")).byte_limit(SIZE).send()
+        )?;
+        assert_eq!(a.version(), Version::HTTP_2);
+        let stream = async {
+            while let Some(chunk) = b.chunk().await? {
+                assert!(chunk.iter().all(|&v| v == b'b'));
+            }
+            assert_eq!(b.bytes_read(), SIZE);
+            assert_eq!(b.version(), Version::HTTP_2);
+            Ok::<_, Error>(())
+        };
+        let (collected, ()) = tokio::try_join!(a.bytes(), stream)?;
+        assert_eq!(collected.len(), SIZE);
+        assert!(collected.iter().all(|&v| v == b'a'));
+        finished.send(()).unwrap();
+        Ok(())
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(client, server).0
+    })
+    .await
+    .expect("multiplexed requests timed out")
 }

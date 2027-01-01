@@ -276,6 +276,7 @@ impl Request {
                     "response headers"
                 );
                 return Ok(Response {
+                    version: response.version(),
                     headers: std::mem::take(response.headers_mut()),
                     inner: Some(response),
                     history,

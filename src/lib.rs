@@ -21,7 +21,7 @@ Enable `http`, `browser` or both to use the corresponding transports."
 )]
 
 pub use bytes::Bytes;
-pub use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
+pub use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Version};
 pub use tokio_util::sync::CancellationToken;
 pub use url::Url;
 
@@ -58,6 +58,7 @@ pub use browser::network::{EventStream, NetworkEvent, PausedRequest};
 #[cfg(feature = "browser")]
 pub use browser::{
     Browser, BrowserBuilder, Capability, Context, Engine, Locator, Navigation, Page, Selection,
+    WindowSize,
 };
 
 #[cfg(all(feature = "http", feature = "browser"))]

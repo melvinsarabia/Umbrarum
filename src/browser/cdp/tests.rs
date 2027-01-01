@@ -83,6 +83,80 @@ async fn churn(engine: Engine, executable: &str, patched: bool) -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+#[ignore = "requires CHROME and a desktop display"]
+async fn chrome_headed_first_tab_is_the_only_page_and_siblings_survive() -> Result<()> {
+    async fn targets(browser: &Browser) -> Result<Vec<String>> {
+        let snapshot = browser
+            .0
+            .conn
+            .cleanup("Target.getTargets", json!({}))
+            .await?;
+        snapshot["targetInfos"]
+            .as_array()
+            .ok_or(Error::Unexpected("target list"))?
+            .iter()
+            .filter(|t| t["type"] == "page")
+            .map(|t| super::super::id(t, "targetId"))
+            .collect()
+    }
+    // Never let this test silently discover the user's ordinary Chrome.
+    let explicit = std::env::var_os("CHROME").expect("set CHROME");
+    assert!(std::path::Path::new(&explicit).is_absolute());
+    let browser = Browser::builder()
+        .discover_chrome()?
+        .chrome_headless(false)
+        .chrome_startup_window(false)
+        .connect()
+        .await?;
+    let check = async {
+        assert!(targets(&browser).await?.is_empty());
+        let ctx = browser.new_context().await?;
+        let first = ctx.new_page().await?;
+        assert_eq!(targets(&browser).await?, [first.target()]);
+        let second = ctx.new_page().await?;
+        let both = targets(&browser).await?;
+        assert_eq!(both.len(), 2);
+        assert!(both.iter().any(|id| id == first.target()));
+        assert!(both.iter().any(|id| id == second.target()));
+        first.close().await?;
+        tokio::time::timeout(Duration::from_secs(2), first.wait_closed())
+            .await
+            .unwrap()?;
+        // Chrome may acknowledge close before getTargets drops the entry.
+        // Only that specific retiring target may linger beside the sibling.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                check_session(&second, 37).await?;
+                let live = targets(&browser).await?;
+                if live == [second.target()] {
+                    return Ok(());
+                }
+                if live.len() != 2 || !both.iter().all(|id| live.contains(id)) {
+                    return Err(Error::Unexpected("sibling or extra page during close"));
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .map_err(|_| Error::Unexpected("closed target still listed"))??;
+        check_session(&second, 38).await?;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(40), browser.wait_disconnected())
+                .await
+                .is_err()
+        );
+        browser.close().await
+    }
+    .await;
+    browser.close().await?;
+    tokio::time::timeout(Duration::from_secs(2), browser.wait_disconnected())
+        .await
+        .unwrap();
+    assert_eq!(browser.process_id(), None);
+    check
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires CHROME"]
 async fn chrome_repeated_cleanup() -> Result<()> {

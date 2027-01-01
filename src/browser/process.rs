@@ -1,6 +1,6 @@
 //! Engine-specific launch and readiness. An attached browser never has an owner here.
 
-use super::{Engine, Selection};
+use super::{Engine, Selection, chrome::ChromeLaunch};
 use crate::{Error, Result, Url};
 #[cfg(not(target_os = "linux"))]
 use process_wrap::tokio::{ChildWrapper, CommandWrap, KillOnDrop};
@@ -85,8 +85,9 @@ impl Owned {
         executable: &Path,
         token: Option<&str>,
         private: bool,
+        chrome: &ChromeLaunch,
     ) -> Result<Self> {
-        let (cmd, profile) = Self::prepare(selection, executable, token, private)?;
+        let (cmd, profile) = Self::prepare(selection, executable, token, private, chrome)?;
         Self::spawn(cmd, profile)
     }
 
@@ -95,6 +96,7 @@ impl Owned {
         executable: &Path,
         token: Option<&str>,
         private: bool,
+        chrome: &ChromeLaunch,
     ) -> Result<(Command, TempDir)> {
         let profile = tempfile::Builder::new()
             .prefix("umbrarum-")
@@ -141,24 +143,7 @@ impl Owned {
                     cmd.env("OBSCURA_UMBRARUM_V1", "1");
                 }
             }
-            Engine::Chrome => {
-                let mut profile_flag = std::ffi::OsString::from("--user-data-dir=");
-                profile_flag.push(path);
-                cmd.arg(profile_flag).args([
-                    "--headless",
-                    "--remote-debugging-port=0",
-                    "--remote-debugging-address=127.0.0.1",
-                    "--no-default-browser-check",
-                    "--no-first-run",
-                    "--disable-background-networking",
-                    "--disable-component-update",
-                    "--disable-default-apps",
-                    "--disable-sync",
-                    "--disable-extensions",
-                    "--disable-breakpad",
-                    "about:blank",
-                ]);
-            }
+            Engine::Chrome => chrome.apply(&mut cmd, path),
         }
         #[cfg(windows)]
         cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW

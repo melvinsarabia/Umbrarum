@@ -160,6 +160,209 @@ async fn dispose(ws: &mut Socket) {
 }
 
 #[tokio::test]
+async fn screenshot_rejects_malformed_images_without_losing_the_page() -> Result<()> {
+    let server = Server::new().await;
+    let replies = [
+        json!({}),
+        json!({"data":""}),
+        json!({"data":"not base64!"}),
+        json!({"data":"bm90IGFuIGltYWdl"}),
+        json!({"data":"iVBORw0KGgo="}),
+    ];
+    let fixture = async {
+        let mut ws = page(&server).await;
+        for reply in &replies {
+            let call = read(&mut ws).await;
+            assert_eq!(call["sessionId"], "primary");
+            assert_eq!(call["method"], "Page.captureScreenshot");
+            assert_eq!(call["params"]["format"], "png");
+            assert_eq!(call["params"]["captureBeyondViewport"], false);
+            respond(&mut ws, &call, reply.clone()).await;
+        }
+        dispose(&mut ws).await;
+    };
+    let client = async {
+        let browser = server.builder().connect().await?;
+        let tab = browser.new_context().await?.new_page().await?;
+        for _ in &replies {
+            assert!(matches!(
+                tab.screenshot().await,
+                Err(Error::Decode(_) | Error::Unexpected(_))
+            ));
+        }
+        browser.close().await
+    };
+    tokio::join!(client, fixture).0
+}
+
+#[tokio::test]
+async fn cancelling_a_pending_screenshot_discards_the_late_reply() -> Result<()> {
+    let server = Server::new().await;
+    let sent = tokio::sync::Notify::new();
+    let cancelled = tokio::sync::Notify::new();
+    let fixture = async {
+        let mut ws = page(&server).await;
+        let call = read(&mut ws).await;
+        assert_eq!(call["method"], "Page.captureScreenshot");
+        sent.notify_one();
+        cancelled.notified().await;
+        respond(&mut ws, &call, json!({"data":"late"})).await;
+        dispose(&mut ws).await;
+    };
+    let client = async {
+        let browser = server.builder().connect().await?;
+        let tab = browser.new_context().await?.new_page().await?;
+        let cancel = async {
+            sent.notified().await;
+            tab.cancellation().cancel();
+        };
+        let (image, ()) = tokio::join!(tab.screenshot(), cancel);
+        assert!(matches!(
+            image,
+            Err(Error::Cancelled("Page.captureScreenshot"))
+        ));
+        cancelled.notify_one();
+        browser.close().await
+    };
+    timeout(MAX_WAIT, async { tokio::join!(client, fixture).0 })
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn resize_uses_the_target_window_and_reports_the_size_chrome_applied() -> Result<()> {
+    let server = Server::new().await;
+    let fixture = async {
+        let mut ws = page(&server).await;
+        let lookup = read(&mut ws).await;
+        assert_eq!(lookup["method"], "Browser.getWindowForTarget");
+        assert_eq!(lookup["params"]["targetId"], "tab");
+        respond(
+            &mut ws,
+            &lookup,
+            json!({"windowId":19,"bounds":{"width":800,"height":600}}),
+        )
+        .await;
+        let resize = read(&mut ws).await;
+        assert_eq!(resize["method"], "Browser.setWindowBounds");
+        assert_eq!(resize["params"]["windowId"], 19);
+        assert_eq!(resize["params"]["bounds"]["width"], 1366);
+        assert_eq!(resize["params"]["bounds"]["height"], 768);
+        respond(&mut ws, &resize, json!({})).await;
+        exchange(
+            &mut ws,
+            "Browser.getWindowForTarget",
+            json!({"windowId":19,"bounds":{"width":1280,"height":720}}),
+        )
+        .await;
+        exchange(
+            &mut ws,
+            "Browser.getWindowForTarget",
+            json!({"windowId":19,"bounds":{"width":0,"height":720}}),
+        )
+        .await;
+        exchange(
+            &mut ws,
+            "Browser.getWindowForTarget",
+            json!({"bounds":{"width":1024,"height":720}}),
+        )
+        .await;
+        dispose(&mut ws).await;
+    };
+    let client = async {
+        let browser = server.builder().connect().await?;
+        let tab = browser.new_context().await?.new_page().await?;
+        for (width, height) in [(0, 1), (1, 0), (u32::MAX, 1), (65_536, 65_536)] {
+            assert!(matches!(
+                tab.set_window_size(width, height).await,
+                Err(Error::Invalid(_))
+            ));
+        }
+        let applied = tab.set_window_size(1366, 768).await?;
+        assert_eq!((applied.width, applied.height), (1280, 720));
+        assert!(matches!(tab.window_size().await, Err(Error::Unexpected(_))));
+        assert!(matches!(
+            tab.set_window_size(1200, 700).await,
+            Err(Error::Unexpected(_))
+        ));
+        browser.close().await
+    };
+    tokio::join!(client, fixture).0
+}
+
+#[tokio::test]
+async fn cancelled_resize_is_uncertain_and_is_not_repeated() -> Result<()> {
+    let server = Server::new().await;
+    let sent = tokio::sync::Notify::new();
+    let fixture = async {
+        let mut ws = page(&server).await;
+        exchange(
+            &mut ws,
+            "Browser.getWindowForTarget",
+            json!({"windowId":17,"bounds":{"width":800,"height":600}}),
+        )
+        .await;
+        let resize = read(&mut ws).await;
+        assert_eq!(resize["method"], "Browser.setWindowBounds");
+        sent.notify_one();
+        dispose(&mut ws).await;
+    };
+    let client = async {
+        let browser = server.builder().connect().await?;
+        let tab = browser.new_context().await?.new_page().await?;
+        let cancel = async {
+            sent.notified().await;
+            tab.cancellation().cancel();
+        };
+        let (resized, ()) = tokio::join!(tab.set_window_size(1024, 720), cancel);
+        assert!(matches!(
+            resized,
+            Err(Error::Uncertain {
+                operation: "Browser.setWindowBounds",
+                ..
+            })
+        ));
+        assert!(matches!(tab.screenshot().await, Err(Error::Cancelled(_))));
+        browser.close().await
+    };
+    tokio::join!(client, fixture).0
+}
+
+#[tokio::test]
+async fn a_different_window_cannot_confirm_the_resize() -> Result<()> {
+    let server = Server::new().await;
+    let fixture = async {
+        let mut ws = page(&server).await;
+        exchange(
+            &mut ws,
+            "Browser.getWindowForTarget",
+            json!({"windowId":7,"bounds":{"width":800,"height":600}}),
+        )
+        .await;
+        exchange(&mut ws, "Browser.setWindowBounds", json!({})).await;
+        exchange(
+            &mut ws,
+            "Browser.getWindowForTarget",
+            json!({"windowId":8,"bounds":{"width":900,"height":700}}),
+        )
+        .await;
+        dispose(&mut ws).await;
+    };
+    let client = async {
+        let browser = server.builder().connect().await?;
+        let tab = browser.new_context().await?.new_page().await?;
+        assert!(
+            tab.set_window_size(900, 700)
+                .await
+                .unwrap_err()
+                .is_uncertain()
+        );
+        browser.close().await
+    };
+    tokio::join!(client, fixture).0
+}
+
+#[tokio::test]
 async fn attachment_cannot_forward_credentials_to_another_port() {
     let server = Server::new().await;
     let other = Server::new().await;
@@ -203,6 +406,190 @@ async fn discovery_redirect_does_not_send_another_request() {
             .await
             .is_err()
     );
+}
+
+#[tokio::test]
+async fn remote_tab_detach_is_sticky_and_distinct_from_cancellation() -> Result<()> {
+    let server = Server::new().await;
+    let (detach, ready) = tokio::sync::oneshot::channel();
+    let fixture = async {
+        let mut ws = page(&server).await;
+        ready.await.unwrap();
+        write(
+            &mut ws,
+            json!({"method":"Target.detachedFromTarget","params":{"sessionId":"primary"}}),
+        )
+        .await;
+        dispose(&mut ws).await;
+    };
+    let client = async {
+        let browser = server.builder().connect().await?;
+        let ctx = browser.new_context().await?;
+        let tab = ctx.new_page().await?;
+        tab.cancellation().cancel();
+        assert!(
+            timeout(Duration::from_millis(30), tab.wait_closed())
+                .await
+                .is_err()
+        );
+        detach.send(()).unwrap();
+        let clone = tab.clone();
+        let (a, b) = tokio::join!(tab.wait_closed(), clone.wait_closed());
+        a?;
+        b?;
+        timeout(MAX_WAIT, tab.wait_closed()).await.unwrap()?;
+        assert!(
+            timeout(Duration::from_millis(30), browser.wait_disconnected())
+                .await
+                .is_err()
+        );
+        browser.close().await?;
+        timeout(MAX_WAIT, browser.wait_disconnected())
+            .await
+            .unwrap();
+        Ok(())
+    };
+    timeout(MAX_WAIT, async { tokio::join!(client, fixture).0 })
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn local_page_and_context_close_wake_waiters_without_detach_events() -> Result<()> {
+    for scope in ["page", "context", "browser"] {
+        let server = Server::new().await;
+        let fixture = async {
+            let mut ws = page(&server).await;
+            if scope == "page" {
+                exchange(&mut ws, "Target.closeTarget", json!({"success":true})).await;
+            }
+            dispose(&mut ws).await;
+            if let Some(Ok(frame)) = timeout(MAX_WAIT, ws.next()).await.unwrap() {
+                assert!(frame.is_close());
+            }
+        };
+        let client = async {
+            let browser = server.builder().connect().await?;
+            let context = browser.new_context().await?;
+            let tab = context.new_page().await?;
+            let close = async {
+                match scope {
+                    "page" => tab.close().await,
+                    "context" => context.close().await,
+                    _ => browser.close().await,
+                }
+            };
+            tokio::try_join!(tab.wait_closed(), close)?;
+            timeout(MAX_WAIT, tab.wait_closed()).await.unwrap()?;
+            browser.close().await
+        };
+        timeout(MAX_WAIT, async { tokio::join!(client, fixture).0 })
+            .await
+            .unwrap()?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn collection_is_explicit_routed_and_never_replayed_after_a_lost_reply() -> Result<()> {
+    let server = Server::new().await;
+    let (sent, notified) = tokio::sync::oneshot::channel();
+    let fixture = async {
+        let mut ws = page(&server).await;
+        let request = read(&mut ws).await;
+        assert_eq!(request["sessionId"], "primary");
+        assert_eq!(request["method"], "HeapProfiler.collectGarbage");
+        assert_eq!(request["params"], json!({}));
+        sent.send(()).unwrap();
+        dispose(&mut ws).await;
+    };
+    let client = async {
+        let browser = server.builder().connect().await?;
+        let context = browser.new_context().await?;
+        let tab = context.new_page().await?;
+        let cancel = async {
+            notified.await.unwrap();
+            tab.cancellation().cancel();
+        };
+        let (result, ()) = tokio::join!(tab.collect_garbage(), cancel);
+        assert!(result.unwrap_err().is_uncertain());
+        browser.close().await
+    };
+    timeout(MAX_WAIT, async { tokio::join!(client, fixture).0 })
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn refused_target_close_does_not_signal_or_repeat_the_command() -> Result<()> {
+    let server = Server::new().await;
+    let fixture = async {
+        let mut ws = page(&server).await;
+        exchange(&mut ws, "Target.closeTarget", json!({"success":false})).await;
+        dispose(&mut ws).await;
+        if let Some(Ok(frame)) = timeout(MAX_WAIT, ws.next()).await.unwrap() {
+            assert!(frame.is_close());
+        }
+    };
+    let client = async {
+        let browser = server.builder().connect().await?;
+        let context = browser.new_context().await?;
+        let tab = context.new_page().await?;
+        for _ in 0..2 {
+            assert!(matches!(
+                tab.close().await,
+                Err(Error::Unexpected("target close"))
+            ));
+        }
+        assert!(
+            timeout(Duration::from_millis(30), tab.wait_closed())
+                .await
+                .is_err()
+        );
+        context.close().await?;
+        tab.wait_closed().await?;
+        browser.close().await
+    };
+    timeout(MAX_WAIT, async { tokio::join!(client, fixture).0 })
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn socket_loss_does_not_confirm_a_target_close() -> Result<()> {
+    let server = Server::new().await;
+    let (drop_socket, ready) = tokio::sync::oneshot::channel();
+    let fixture = async {
+        let ws = page(&server).await;
+        ready.await.unwrap();
+        drop(ws);
+    };
+    let client = async {
+        let browser = server.builder().connect().await?;
+        let ctx = browser.new_context().await?;
+        let tab = ctx.new_page().await?;
+        drop_socket.send(()).unwrap();
+        let ((), closed) = tokio::join!(browser.wait_disconnected(), tab.wait_closed());
+        assert!(matches!(
+            closed,
+            Err(Error::Transport {
+                kind: Failure::Disconnected,
+                ..
+            })
+        ));
+        assert!(matches!(
+            tab.wait_closed().await,
+            Err(Error::Transport {
+                kind: Failure::Disconnected,
+                ..
+            })
+        ));
+        assert!(browser.close().await.is_err());
+        Ok(())
+    };
+    timeout(MAX_WAIT, async { tokio::join!(client, fixture).0 })
+        .await
+        .unwrap()
 }
 
 #[tokio::test]

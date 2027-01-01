@@ -15,6 +15,8 @@ use tokio::{
     time::{Instant, sleep},
 };
 
+mod visual;
+
 /// A document navigation, including redirects applied by the engine.
 #[derive(Clone)]
 #[non_exhaustive]
@@ -45,12 +47,16 @@ impl Drop for PageState {
             && !self.context.0.close.started()
             && !self.context.0.browser.0.close.started()
         {
-            on_drop(close_target(self.context.clone(), self.target.clone()));
+            on_drop(close_target(
+                self.context.clone(),
+                self.target.clone(),
+                self.session.closed.clone(),
+            ));
         }
     }
 }
 
-async fn close_target(context: Context, target: String) -> Result<()> {
+async fn close_target(context: Context, target: String, closed: CancellationToken) -> Result<()> {
     let _active = context.0.creation.read().await;
     let browser = &context.0.browser.0;
     let _guard = browser.creation.read().await;
@@ -64,6 +70,7 @@ async fn close_target(context: Context, target: String) -> Result<()> {
     if response["success"].as_bool() == Some(false) {
         return Err(Error::Unexpected("target close"));
     }
+    closed.cancel();
     Ok(())
 }
 
@@ -99,7 +106,7 @@ impl Page {
             )
             .await
             .and_then(|v| id(&v, "sessionId"))
-            .and_then(|key| conn.session(key, &cancel));
+            .and_then(|key| conn.session(key, &cancel, context.0.closed.child_token()));
         let session = match attached {
             Ok(key) => key,
             Err(e) => {
@@ -194,6 +201,25 @@ impl Page {
     /// Signal cancellation to this page and its listeners.
     pub fn cancellation(&self) -> CancellationToken {
         self.0.cancel.clone()
+    }
+
+    /// Wait for this page handle to close, independently of operation cancellation.
+    ///
+    /// An acknowledged page or context close, or a DevTools session detach,
+    /// ends this wait. A detach alone does not prove the underlying tab was
+    /// destroyed. A previous close is remembered. Dropping the wait does not
+    /// close a tab or send a command. Use [`super::Browser::wait_disconnected`]
+    /// to observe the entire connection separately.
+    ///
+    /// # Errors
+    /// Returns [`Error::Transport`] with [`Failure::Disconnected`] if the
+    /// connection stops before a page closure is observed.
+    pub async fn wait_closed(&self) -> Result<()> {
+        tokio::select! {
+            biased;
+            _ = self.0.session.closed.cancelled() => Ok(()),
+            _ = self.conn().wait_disconnected() => Err(super::cdp::disconnected()),
+        }
     }
 
     /// Navigate once and wait for document readiness and the final document status.
@@ -424,6 +450,25 @@ impl Page {
         self.evaluate_with("p=>{const x=document.evaluate(p,document,null,7,null);return Array.from({length:x.snapshotLength},(_,i)=>x.snapshotItem(i).textContent)}",&xpath).await
     }
 
+    /// Ask Chrome to collect unreachable JavaScript objects for this target.
+    ///
+    /// This is an explicit maintenance operation for long-lived pages. It can
+    /// pause work in the same renderer and change when weak references expire.
+    /// Acknowledgement does not guarantee a smaller process or a specific
+    /// number of freed bytes. Umbrarum never schedules collection on its own.
+    ///
+    /// # Errors
+    /// Returns [`Error::Unsupported`] without [`Capability::GarbageCollection`].
+    /// A timeout, cancellation or disconnect after sending the command can
+    /// leave its outcome unknown. Dropping the future cannot stop a collection
+    /// that Chrome has already begun.
+    pub async fn collect_garbage(&self) -> Result<()> {
+        self.selection().require(Capability::GarbageCollection)?;
+        self.call("HeapProfiler.collectGarbage", json!({}), self.deadline()?)
+            .await?;
+        Ok(())
+    }
+
     /// Set an IANA time zone and confirm the browser's reported identifier.
     ///
     /// # Errors
@@ -470,7 +515,12 @@ impl Page {
             .close
             .run(async move {
                 state.cancel.cancel();
-                close_target(state.context.clone(), state.target.clone()).await
+                close_target(
+                    state.context.clone(),
+                    state.target.clone(),
+                    state.session.closed.clone(),
+                )
+                .await
             })
             .await
     }

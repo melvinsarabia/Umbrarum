@@ -3,10 +3,11 @@
 
 mod support;
 
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use std::{sync::atomic::Ordering, time::Duration};
 use support::Site;
-use umbrarum::{Browser, Capability, Engine, Error, Result};
+use umbrarum::{Browser, Capability, Capture, Engine, Error, Page, Result, Terminal};
 
 fn launch(engine: Engine) -> umbrarum::BrowserBuilder {
     let key = match engine {
@@ -44,6 +45,9 @@ fn capability_selection_is_pure_and_never_changes_a_pin() {
         Capability::RequestHeaders,
         Capability::PostData,
         Capability::TimeZone,
+        Capability::WindowBounds,
+        Capability::Screenshot,
+        Capability::GarbageCollection,
         Capability::ResponseBytes((2 << 20) + 1),
         Capability::SynchronousXhr,
         Capability::EarlyRequestEvents,
@@ -96,6 +100,22 @@ fn capability_selection_is_pure_and_never_changes_a_pin() {
         .unwrap();
     assert_eq!(chrome.engine, Engine::Chrome);
     assert!(!chrome.obscura_extension);
+    for cap in [
+        Capability::WindowBounds,
+        Capability::Screenshot,
+        Capability::GarbageCollection,
+    ] {
+        assert!(!both().obscura_extension().select().unwrap().supports(cap));
+        assert_eq!(
+            both()
+                .obscura_extension()
+                .require(cap)
+                .select()
+                .unwrap()
+                .engine,
+            Engine::Chrome
+        );
+    }
     assert!(
         both()
             .endpoint(Engine::Chrome, "http://127.0.0.1:9")
@@ -188,6 +208,19 @@ async fn exercise(engine: Engine, extended: bool) -> Result<()> {
     assert!(page.xpath_texts("//main/li").await?.is_empty());
     eprintln!("document and selectors ready");
     if engine == Engine::Chrome {
+        let sibling = context.new_page().await?;
+        assert_eq!(sibling.evaluate::<u32>("window.kept = 18").await?, 18);
+        let retained: bool = page
+            .evaluate("window.kept = document.querySelector('main'); !!kept")
+            .await?;
+        assert!(retained);
+        page.collect_garbage().await?;
+        assert!(
+            page.evaluate::<bool>("kept === document.querySelector('main')")
+                .await?
+        );
+        assert_eq!(sibling.evaluate::<u32>("window.kept").await?, 18);
+        sibling.close().await?;
         let sync:Value=page.evaluate("(()=>{const x=new XMLHttpRequest();x.open('GET','/xhr',false);x.send();return JSON.parse(x.responseText)})()").await?;
         assert_eq!(sync["value"], "café 日本");
         for (name, offset) in [("Pacific/Honolulu", 600), ("Asia/Manila", -480)] {
@@ -199,6 +232,22 @@ async fn exercise(engine: Engine, extended: bool) -> Result<()> {
             );
         }
     } else {
+        assert!(matches!(
+            page.collect_garbage().await,
+            Err(Error::Unsupported(_))
+        ));
+        assert!(matches!(
+            page.screenshot().await,
+            Err(Error::Unsupported(_))
+        ));
+        assert!(matches!(
+            page.window_size().await,
+            Err(Error::Unsupported(_))
+        ));
+        assert!(matches!(
+            page.set_window_size(900, 600).await,
+            Err(Error::Unsupported(_))
+        ));
         assert!(matches!(
             page.set_timezone("Asia/Manila").await,
             Err(Error::Unsupported(_))
@@ -458,6 +507,13 @@ async fn attach(engine: Engine) -> Result<()> {
     let separate = borrowed.new_context().await?;
     let target = separate.new_page().await?;
     target.navigate(site.url("/jump")).await?;
+    if engine == Engine::Chrome {
+        let original = sibling.window_size().await?;
+        let resized = target.set_window_size(960, 640).await?;
+        assert_eq!(resized, target.window_size().await?);
+        assert_eq!(sibling.window_size().await?, original);
+        assert!(target.screenshot().await?.starts_with(b"\x89PNG\r\n\x1a\n"));
+    }
     assert_eq!(
         target
             .evaluate::<String>("fetch('/echo').then(r=>r.json()).then(x=>x.auth)")
@@ -503,4 +559,138 @@ async fn obscura_attach() -> Result<()> {
 #[ignore = "requires CHROME"]
 async fn chrome_attach() -> Result<()> {
     attach(Engine::Chrome).await
+}
+
+async fn check_viewport(page: &Page, color: [u32; 3]) -> Result<()> {
+    let bytes = page.screenshot().await?;
+    // Decode the returned file in the browser and sample a pixel from the fixture.
+    let [width, height, r, g, b, a] = page
+        .evaluate_with::<[u32; 6]>(
+            r#"async data => {
+                const image = new Image();
+                image.src = "data:image/png;base64," + data;
+                await image.decode();
+                const canvas = document.createElement("canvas");
+                canvas.width = canvas.height = 1;
+                const ctx = canvas.getContext("2d");
+                ctx.drawImage(image, -Math.floor(image.width/2), -Math.floor(image.height/2));
+                return [image.width, image.height, ...ctx.getImageData(0, 0, 1, 1).data];
+            }"#,
+            &STANDARD.encode(&bytes),
+        )
+        .await?;
+    let [css_width, css_height] = page
+        .evaluate::<[u32; 2]>("[innerWidth, innerHeight]")
+        .await?;
+    eprintln!("viewport {css_width}x{css_height}, PNG {width}x{height}");
+    assert!((width * 2).abs_diff(css_width * 3) <= 2);
+    assert!((height * 2).abs_diff(css_height * 3) <= 2);
+    assert_eq!([r, g, b], color);
+    assert_eq!(a, 255);
+    Ok(())
+}
+
+async fn chrome_visual(headed: bool) -> Result<()> {
+    let site = Site::start().await;
+    let mut builder = launch(Engine::Chrome)
+        .chrome_window_size(1000, 700)
+        .chrome_arg("--lang=en-US")
+        .chrome_args(["--force-device-scale-factor=1.5", "--no-proxy-server"])
+        .require(Capability::Screenshot)
+        .require(Capability::WindowBounds);
+    if headed {
+        builder = builder.chrome_headless(false).chrome_startup_window(false);
+        // A covered Windows fixture can stop receiving layout and wheel events.
+        if cfg!(windows) {
+            builder = builder.chrome_arg("--disable-backgrounding-occluded-windows");
+        }
+    }
+    let browser = builder.connect().await?;
+    let result = exercise_window(&browser, &site, headed).await;
+    browser.close().await?;
+    result
+}
+
+async fn exercise_window(browser: &Browser, site: &Site, headed: bool) -> Result<()> {
+    let ctx = browser.new_context().await?;
+    let page = ctx.new_page().await?;
+    let initial = page.window_size().await?;
+    eprintln!("headed={headed}, initial {initial:?}");
+    assert_eq!((initial.width, initial.height), (1000, 700));
+    page.set_timezone("Asia/Kuala_Lumpur").await?;
+    assert_eq!(page.navigate(site.url("/catalog")).await?.status, Some(200));
+    let settings = page
+        .evaluate::<Value>(
+            "[devicePixelRatio, navigator.language, navigator.userAgent.includes('HeadlessChrome'),
+          new Date().getTimezoneOffset()]",
+        )
+        .await?;
+    assert_eq!(settings, json!([1.5, "en-US", !headed, -480]));
+    page.evaluate::<Value>("document.body.style.backgroundColor = 'lime'")
+        .await?;
+    check_viewport(&page, [0, 255, 0]).await?;
+
+    let [width, height] = page
+        .evaluate::<[u32; 2]>("[innerWidth, innerHeight]")
+        .await?;
+    let applied = page.set_window_size(800, 600).await?;
+    eprintln!("after resize {applied:?}");
+    assert!(applied.width < initial.width && applied.height < initial.height);
+    if !headed {
+        assert_eq!((applied.width, applied.height), (800, 600));
+    }
+    // A hidden tab can retain its old dimensions after a native resize.
+    // Wait for a visible, laid-out viewport before sending the wheel input.
+    page.wait_for(&format!(
+        "!document.hidden && innerWidth < {width} && innerHeight < {height} && \
+         outerWidth === {} && outerHeight === {}",
+        applied.width, applied.height
+    ))
+    .await?;
+    assert_eq!(page.window_size().await?, applied);
+
+    let mut listener = page.subscribe(Capture::default().url_contains("/batch?").expected(1))?;
+    page.wheel(90, 90, 500).await?;
+    page.wait_for("window.completed === 1").await?;
+    let batch = listener.next().await?;
+    assert_eq!(batch.terminal, Terminal::Finished);
+    assert_eq!(batch.response.unwrap().status, 200);
+    assert_eq!(
+        serde_json::from_slice::<Value>(batch.body.value().unwrap()).unwrap(),
+        json!({"n":1,"rows":[3,4],"ok":true})
+    );
+    assert!(listener.stop().await?.is_complete());
+    assert_eq!(site.counts.batches.load(Ordering::SeqCst), 1);
+
+    let mut empty = page.subscribe(Capture::default().url_contains("/blank").expected(1))?;
+    assert_eq!(
+        page.evaluate::<u16>("fetch('/blank').then(r => r.status)")
+            .await?,
+        200
+    );
+    let blank = empty.next().await?;
+    assert_eq!(blank.terminal, Terminal::Finished);
+    assert_eq!(blank.response.unwrap().status, 200);
+    assert!(blank.body.value().unwrap().is_empty());
+    assert!(empty.stop().await?.is_complete());
+
+    page.evaluate::<Value>("document.body.style.backgroundColor = 'blue'")
+        .await?;
+    check_viewport(&page, [0, 0, 255]).await?;
+    page.close().await?;
+    assert!(matches!(page.screenshot().await, Err(Error::Closed(_))));
+    assert!(matches!(page.window_size().await, Err(Error::Closed(_))));
+    ctx.close().await
+}
+
+#[tokio::test]
+#[ignore = "requires CHROME"]
+async fn chrome_headless_window_and_screenshot() -> Result<()> {
+    chrome_visual(false).await
+}
+
+#[tokio::test]
+#[ignore = "requires CHROME and a graphical desktop"]
+async fn chrome_headed_window_and_screenshot() -> Result<()> {
+    chrome_visual(true).await
 }

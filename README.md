@@ -17,6 +17,7 @@
 
 <p align="center">
   <a href="#quick-start">Quick&nbsp;start</a> ·
+  <a href="#benchmarks">Benchmarks</a> ·
   <a href="#installation">Install</a> ·
   <a href="#examples">Examples</a> ·
   <a href="#documentation">Docs</a> ·
@@ -27,6 +28,22 @@ Stream HTTP responses, interact with web pages and inspect the requests
 they make. Use the HTTP client and browser independently or together, with
 isolated sessions, [bounded network capture](#network-capture) and
 [explicit cookie handoff](#cookie-handoff).
+
+## Benchmarks
+
+These are the best 30-second averages from a Linux loopback test. The
+server waited 25 ms per response. Each bar shows verified work per second
+on that chart's scale.
+
+<a href="https://github.com/melvinsarabia/Umbrarum/blob/main/docs/STRESS.md">
+  <picture>
+    <source media="(max-width: 560px)" srcset="https://raw.githubusercontent.com/melvinsarabia/Umbrarum/main/assets/throughput-narrow.png">
+    <img width="864" src="https://raw.githubusercontent.com/melvinsarabia/Umbrarum/main/assets/throughput.png" alt="Browser averaged 115.4 verified pages per second at 16 tabs. HTTP client averaged 2,463.8 verified requests per second at 64 workers.">
+  </picture>
+</a>
+
+The browser stalled in a separate one-minute run. The HTTP test used
+unencrypted HTTP/1.1. [See the workload, failures and limits](https://github.com/melvinsarabia/Umbrarum/blob/main/docs/STRESS.md).
 
 ## Quick start
 
@@ -80,6 +97,17 @@ The browser fills a form, scrolls three times and checks the resulting rows.
 Verified 8 rows and 3 captured responses
 ```
 
+To open a URL in a fresh, visible Chrome window, run the Rust launcher.
+
+```sh
+cargo run --locked --release --bin umbrarum-open -- 'https://example.com/'
+```
+
+It checks `CHROME` first, then standard installation paths. Close the tab
+or press Ctrl+C to end the session. See the
+[launcher guide](https://github.com/melvinsarabia/Umbrarum/blob/main/docs/ENGINES.md#open-a-url-in-chrome)
+for a browser-only build.
+
 ## Installation
 
 Add Umbrarum and Tokio to your project’s `Cargo.toml`. The Git dependency
@@ -132,8 +160,8 @@ async fn first_chunk(
 
 The limit applies to the decoded response. A chunk can end mid-document.
 Use `bytes()`, `text()` or `json()` to read the remainder, or drop the
-response to stop early. HTTP error statuses remain available through
-`status()`. Use `retry_after()` and `cookie_issues()` to inspect the server’s
+response to stop early. Read the HTTP version with `version()` and the
+status with `status()`. Use `retry_after()` and `cookie_issues()` to inspect the server’s
 retry guidance and any rejected cookies.
 
 ### Browser automation
@@ -159,6 +187,22 @@ async fn search(page: &Page, url: &str, term: &str) -> Result<String> {
 Locators resolve against the current document each time you use them.
 Wait for asynchronous changes with `wait_for` and a side-effect-free
 predicate. Pass values into trusted scripts with `evaluate_with`.
+
+Chrome launches headless by default. To see the page, set `CHROME` as in the
+[quick start](#quick-start) and run the [headed Chrome example](https://github.com/melvinsarabia/Umbrarum/blob/main/examples/chrome_window.rs)
+on a desktop. It reports the window size, viewport and scale, then saves a
+PNG of the visible page. Supply a new file path.
+
+```sh
+cargo run --locked --no-default-features --features browser --example chrome_window -- viewport.png
+```
+
+Use `chrome_headless(false)` and `chrome_window_size(1366, 768)` on the
+builder. Pass trusted launch switches with `chrome_arg` or `chrome_args`.
+For launched or attached Chrome, `page.window_size().await?` reads the outer
+size and `page.set_window_size(1024, 720).await?` returns the size Chrome
+reports after resizing. `page.screenshot().await?` returns PNG bytes for
+the [visible viewport](https://github.com/melvinsarabia/Umbrarum/blob/main/docs/ENGINES.md#chrome-windows-and-screenshots).
 
 ### Network capture
 
@@ -202,9 +246,10 @@ async fn next_batch(page: &Page) -> Result<usize> {
 ```
 
 Check the report even when the page action succeeds. `report.stats` and
-`report.remaining` distinguish drops from unfinished work. An empty body
-differs from a missing one. Without `expected`, the report covers only
-events the engine exposed.
+`report.remaining` distinguish drops from unfinished work. Even an HTTP 200
+can have an empty body. In that case `body.value()` returns `Some` with
+zero bytes. For a missing body it returns `None`. Without `expected`, the
+report covers only events the engine exposed.
 
 `retained_bytes` covers pending metadata, reserved reads and queued records.
 Budget separately for records you keep. Passive capture never enables
@@ -297,6 +342,8 @@ when it meets your requirements.
 | Intermediate document redirects | Unavailable | Yes | Yes |
 | XPath | Nested HTML tags | Nested HTML tags | Native |
 | Per-page time zone and synchronous XHR | Unavailable | Unavailable | Yes |
+| Headed launch, window sizing and viewport PNGs | Unavailable | Unavailable | Yes |
+| Explicit JavaScript garbage collection | Unavailable | Unavailable | Yes |
 
 Stock Obscura omits some domain and partition information. Umbrarum rejects
 ambiguous transfers. Require `ExactCookieScope` when importing new DNS-host
@@ -335,7 +382,8 @@ a switch to another engine.
 | --- | --- |
 | [Examples](https://github.com/melvinsarabia/Umbrarum/tree/main/examples) | Complete HTTP, browser and concurrent hybrid programs |
 | [Architecture](https://github.com/melvinsarabia/Umbrarum/blob/main/docs/ARCHITECTURE.md) | Connection pools, ownership, cancellation and resource limits |
-| [Benchmarks](https://github.com/melvinsarabia/Umbrarum/blob/main/docs/PERFORMANCE.md) | Throughput, latency, CPU and memory on a local workload |
+| [Concurrent load](https://github.com/melvinsarabia/Umbrarum/blob/main/docs/STRESS.md) | Verified page and request rates, latency and the browser follow-up |
+| [Session benchmarks](https://github.com/melvinsarabia/Umbrarum/blob/main/docs/PERFORMANCE.md) | Four-request workflows, CPU time and memory |
 | [Reproduce the benchmarks](https://github.com/melvinsarabia/Umbrarum/tree/main/benchmarks) | Workload definitions, commands and validation tools |
 | [Verification](https://github.com/melvinsarabia/Umbrarum/blob/main/docs/VERIFICATION.md) | Original 1.0.0 qualification on Windows and Linux |
 | [Testing guide](https://github.com/melvinsarabia/Umbrarum/blob/main/docs/ROADMAP.md) | Feature combinations, fixture setup and real-browser tests |
@@ -367,32 +415,17 @@ cargo doc --locked --all-features --no-deps
 
 ## Test results
 
-Tested on 31 December 2026 against commit [`950b3e9`](https://github.com/melvinsarabia/Umbrarum/commit/950b3e9fb4d7b8e6e18647106451925c8ba2798b)
-with Rust 1.101.0. All checks used local servers and disposable profiles.
-The browser, capture and isolation rows show results **per engine** for
-stock Obscura 0.3.0 and Chrome 159.
-
-| Check | Windows 11 | Ubuntu 24.04 | What the test verified |
-| --- | ---: | ---: | --- |
-| [HTTP requests](https://github.com/melvinsarabia/Umbrarum/blob/950b3e9fb4d7b8e6e18647106451925c8ba2798b/examples/http.rs) | Pass | Pass | Stopped after six bytes, then checked the JSON POST at the server. |
-| [Browser automation](https://github.com/melvinsarabia/Umbrarum/blob/950b3e9fb4d7b8e6e18647106451925c8ba2798b/examples/browser.rs) | 8/8 rows | 8/8 rows | Filled a form and read the rows in order. |
-| [Network capture](https://github.com/melvinsarabia/Umbrarum/blob/950b3e9fb4d7b8e6e18647106451925c8ba2798b/examples/browser.rs) | 3/3 replies | 3/3 replies | Checked the status and JSON body after each scroll. |
-| [Session isolation](https://github.com/melvinsarabia/Umbrarum/blob/950b3e9fb4d7b8e6e18647106451925c8ba2798b/examples/hybrid.rs) | 2/2 sessions | 2/2 sessions | Concurrent HTTP → browser → HTTP flows kept distinct cookies. |
-| [Stream cleanup](https://github.com/melvinsarabia/Umbrarum/blob/950b3e9fb4d7b8e6e18647106451925c8ba2798b/tests/stream_lifecycle.rs) | 16/16 sockets | 16/16 sockets | Closed stalled sockets while the client stayed active. |
-| [Protocol handling](https://github.com/melvinsarabia/Umbrarum/blob/950b3e9fb4d7b8e6e18647106451925c8ba2798b/tests/protocol.rs) | 20/20 cases | 20/20 cases | Handled missing events and disconnects without replaying uncertain actions. |
-
-The browser-free suite passed **60 tests on Windows 11 (GNU)** and
-**59 on Ubuntu 24.04 (WSL2)**. These totals include stream cleanup and
-protocol handling. They exclude 33 opt-in browser tests.
+Run the tests that need no installed browser with the following command.
 
 ```sh
 cargo test --locked --all-features
 ```
 
-Run the [quick start](#quick-start) and [hybrid example](#cookie-handoff)
-to reproduce the browser rows. The [testing guide](https://github.com/melvinsarabia/Umbrarum/blob/main/docs/ROADMAP.md)
-covers the full engine suites and optional extension. On Linux, a forced
-Chrome shutdown can leave a temporary socket directory behind.
+The [testing guide](https://github.com/melvinsarabia/Umbrarum/blob/main/docs/ROADMAP.md)
+covers real browser tests, disposable profiles and the optional extension.
+The [original qualification](https://github.com/melvinsarabia/Umbrarum/blob/main/docs/VERIFICATION.md)
+records the Windows and Linux checks. On Linux, a forced Chrome shutdown
+can leave a temporary socket directory behind.
 
 ## License
 

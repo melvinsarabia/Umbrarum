@@ -127,7 +127,8 @@ async fn tls_flow(engine: Engine, executable: &str, extension: bool) -> Result<(
     if extension {
         launch = launch.obscura_extension();
     }
-    let (mut cmd, profile) = Owned::prepare(launch.select()?, &path, token, true)?;
+    let (mut cmd, profile) =
+        Owned::prepare(launch.select()?, &path, token, true, &launch.chrome_launch)?;
     match engine {
         Engine::Obscura => {
             let root = profile.path().join("fixture.pem");

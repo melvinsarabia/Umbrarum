@@ -73,12 +73,29 @@ fn shareable_handles_are_send_sync_and_debuggable() {
         shared::<umbrarum::Browser>();
         shared::<umbrarum::Context>();
         shared::<umbrarum::Page>();
+        shared::<umbrarum::WindowSize>();
         shared::<umbrarum::Locator>();
         shared::<umbrarum::Capture>();
         shared::<umbrarum::Exchange>();
     }
     #[cfg(all(feature = "browser", feature = "http"))]
     shared::<umbrarum::HybridSession>();
+}
+
+#[cfg(feature = "browser")]
+#[tokio::test]
+async fn rejected_chrome_launch_keeps_switch_values_private() {
+    let log = Log::default();
+    let _guard = log.record();
+    let builder = umbrarum::Browser::builder()
+        .executable(umbrarum::Engine::Chrome, "unused.exe")
+        .chrome_arg("--lang=PRIVATE_MARKER_locale")
+        .chrome_arg("--user-data-dir=PRIVATE_MARKER_profile");
+    assert_private(&format!("{builder:?}"));
+    let error = builder.connect().await.unwrap_err();
+    assert!(matches!(error, Error::Invalid(_)));
+    assert_private(&format!("{error} {error:?}"));
+    log.verify(&["reserved Chrome switch"]);
 }
 
 #[cfg(feature = "http")]

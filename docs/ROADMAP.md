@@ -91,8 +91,17 @@ path is too long. If a custom path causes this, run the example with
 `TMPDIR=/tmp` or another short, writable temporary directory.
 
 ```sh
-cargo test --locked --all-features -- --include-ignored --skip extension_ --test-threads=1
+cargo test --locked --all-features -- --include-ignored --skip extension_ --skip chrome_headed_ --test-threads=1
 cargo test --locked --all-features -- --ignored extension_ --test-threads=1
+```
+
+Run the headed checks separately on a graphical desktop with `CHROME` set.
+Both Chrome modes verify the launch arguments, window size, viewport pixels,
+scrolling and captured responses. The desktop checks open visible windows
+and verify process exit and temporary profile removal.
+
+```sh
+cargo test --locked --all-features -- --ignored chrome_headed_ --test-threads=1
 ```
 
 Check [the example programs](../README.md#quick-start) against each
@@ -115,3 +124,26 @@ licenses. Exclude private data, local settings, binaries and the optional
 Obscura patch. Check [dependency terms](DEPENDENCIES.md) and current
 advisories against the actual lockfile. Release ownership and publication
 remain separate from these local checks.
+
+## Performance checks for future changes
+
+The [stress test](STRESS.md) covers cleartext requests and browser tabs.
+For HTTPS, measure HTTP/1.1 and HTTP/2 separately. Check the negotiated
+protocol, response bytes and request count at the receiver. Separate fresh
+connections from pooled requests. Confirm overlapping streams on one HTTP/2
+connection before reporting multiplexing.
+
+Compare throughput, tail latency, CPU time, peak memory and binary size on
+the same workload. Keep the HTTP client independent of browser code. A
+transport change must preserve certificate checks, routing, cancellation
+and the minimum supported Rust version.
+
+For browser changes, measure context and page creation separately. Track
+the Rust controller and the engine process tree through sustained work.
+Record pauses, failed attempts, cleanup and the slowest interval. Compare
+any explicit garbage collection against the default on the same build.
+
+Continue supporting external Chrome and Obscura. Reconsider maintaining a
+Chromium fork only if a repeatable workload shows a gap that existing engines
+and controller changes cannot close, and the benefit justifies ongoing
+security updates, builds, and testing.

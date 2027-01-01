@@ -52,6 +52,16 @@ that deliberately escape a process group require OS containment. When
 attaching to a browser, the application that launched it remains responsible
 for its process and profile. Umbrarum disposes its own contexts only.
 
+`Page::wait_closed` waits for a DevTools session to detach or for the engine
+to acknowledge closure of the page or its context. A previous close also
+satisfies the wait. Cancelling an operation does not confirm closure.
+Detaching a session can leave the tab alive.
+
+`Browser::wait_disconnected` observes the control connection. If that
+connection ends first, `Page::wait_closed` returns a disconnection error.
+Dropping either wait leaves the browser alone. Always await `Browser::close`
+to finish cleanup, even after a disconnect.
+
 ## HTTP
 
 The default connection timeout is 10 seconds. A 30-second total deadline
@@ -65,6 +75,8 @@ proxy applies to all HTTP requests from that client. It has no effect on
 browser routing.
 
 `Request::send` returns statuses including 403, 404 and 429 as data.
+`Response::version` reports the HTTP version of the final response. You can
+still read it after the last chunk. It does not identify the TLS version.
 `Response::retry_after` parses seconds and HTTP dates. The library never
 schedules a retry. Bodyless GET and HEAD requests can follow 301, 302, 307
 and 308 responses. A 303 discards the payload and uses GET, preserving HEAD.
@@ -79,6 +91,12 @@ across all reads combined. An error terminates the stream and subsequent
 reads repeat the error. Drop the response to stop early. A connection with
 an unread body may be discarded. The limit bounds delivered bytes. The
 transport, decoder and deserialized application values also consume memory.
+
+Collection reuses an empty or single-chunk result without a second buffer.
+When the first two chunks total at least 32 KiB, the collector can reserve
+up to 1 MiB more for a known remaining length within the byte budget.
+The collector checks each delivered chunk even when the length is known.
+Use `chunk` to process large responses without retaining the whole body.
 
 ## Cookie transfers
 
@@ -148,6 +166,12 @@ to 15 seconds. A deadline includes nested waits for the operation.
 | One decoded response body | 2 MiB |
 | Pending metadata, read reservations and queued records | 16 MiB per subscription |
 | Time to finish pending reads after stop | 3 seconds |
+
+Screenshots use the same CDP reply path. The 24 MiB message limit includes
+the base64 image and JSON envelope. An oversized message closes the control
+connection. Budget for the decoded PNG and for images the application keeps.
+The [Chrome window guide](ENGINES.md#chrome-windows-and-screenshots) covers
+window ownership, viewport measurements and device scale.
 
 A subscription starts synchronously. Create it before the triggering action.
 Filter by request URL substring, method or resource type. A response for a

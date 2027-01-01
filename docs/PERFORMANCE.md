@@ -1,5 +1,8 @@
 # Umbrarum 1.0.0 performance on the loopback workload
 
+For individual requests and concurrent tabs, see the
+[separate stress test](STRESS.md). The rates below count whole workflows.
+
 One **verified workflow** opens a fresh session, completes four requests,
 checks every byte of a 64 KiB POST response and closes the session. A
 separate server verifies the requests and cookies in order. The

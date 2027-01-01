@@ -2,12 +2,14 @@
 
 mod builder;
 mod cdp;
+mod chrome;
 pub(crate) mod filter;
 pub(crate) mod network;
 mod page;
 mod process;
 
 pub use builder::{BrowserBuilder, Capability, Engine, Selection};
+pub use chrome::WindowSize;
 pub use page::{Locator, Navigation, Page};
 
 use crate::{CancellationToken, Error, Result, Url, deadline::Deadline};
@@ -16,7 +18,7 @@ use futures_util::{StreamExt, stream};
 use process::Owned;
 use serde_json::{Value, json};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, hash_map::Entry},
     sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
@@ -79,7 +81,7 @@ struct BrowserState {
     owned: Mutex<Option<Owned>>,
     timeout: Duration,
     cancel: CancellationToken,
-    contexts: Mutex<HashSet<String>>,
+    contexts: Mutex<HashMap<String, CancellationToken>>,
     creation: RwLock<()>,
     close: Close,
 }
@@ -103,7 +105,7 @@ impl Drop for BrowserState {
 async fn shutdown(
     conn: Connection,
     child: Option<Owned>,
-    ids: HashSet<String>,
+    ids: HashMap<String, CancellationToken>,
     engine: Engine,
 ) -> Result<()> {
     let mut result = Ok(());
@@ -111,14 +113,19 @@ async fn shutdown(
         let deadline = Deadline::after(Duration::from_secs(3))?;
         let cancel = CancellationToken::new();
         let mut contexts = stream::iter(ids)
-            .map(|id| {
-                conn.call(
+            .map(|(id, closed)| {
+                let dispose = conn.call(
                     None,
                     "Target.disposeBrowserContext",
                     json!({"browserContextId":id}),
                     deadline,
                     &cancel,
-                )
+                );
+                async move {
+                    dispose.await?;
+                    closed.cancel();
+                    Ok::<_, Error>(())
+                }
             })
             .buffer_unordered(16);
         while let Some(disposed) = contexts.next().await {
@@ -219,6 +226,16 @@ impl Browser {
         lock(&self.0.owned).as_ref().and_then(Owned::pid)
     }
 
+    /// Wait until the DevTools connection stops, including local shutdown.
+    ///
+    /// Returns immediately for a connection that already stopped. Neither
+    /// closing one tab nor cancelling a page ends a live connection. Dropping
+    /// this wait has no effect. Still await [`Self::close`] to reap an owned
+    /// process and remove its temporary profile after a disconnect.
+    pub async fn wait_disconnected(&self) {
+        self.0.conn.wait_disconnected().await;
+    }
+
     /// Create an isolated context without navigating.
     ///
     /// # Errors
@@ -242,13 +259,18 @@ impl Browser {
                 )
                 .await?;
             let key = id(&result, "browserContextId")?;
-            if !lock(&state.contexts).insert(key.clone()) {
-                return Err(Error::Unexpected("duplicate browser context"));
+            let closed = CancellationToken::new();
+            match lock(&state.contexts).entry(key.clone()) {
+                Entry::Vacant(entry) => {
+                    entry.insert(closed.clone());
+                }
+                Entry::Occupied(_) => return Err(Error::Unexpected("duplicate browser context")),
             }
             Ok(Context(Arc::new(ContextState {
                 browser: browser.clone(),
                 id: key,
                 cancel: state.cancel.child_token(),
+                closed,
                 creation: RwLock::default(),
                 close: Close::default(),
             })))
@@ -281,6 +303,7 @@ struct ContextState {
     browser: Browser,
     id: String,
     cancel: CancellationToken,
+    closed: CancellationToken,
     creation: RwLock<()>,
     close: Close,
 }
@@ -299,9 +322,9 @@ async fn dispose(browser: Browser, id: String) -> Result<()> {
     let _active = state.creation.read().await;
     // Claim disposal before sending. A lost acknowledgement must never cause
     // shutdown to repeat the same command. Created contexts use disposeOnDetach.
-    if !lock(&state.contexts).remove(&id) {
+    let Some(closed) = lock(&state.contexts).remove(&id) else {
         return Ok(());
-    }
+    };
     state
         .conn
         .cleanup(
@@ -309,6 +332,7 @@ async fn dispose(browser: Browser, id: String) -> Result<()> {
             json!({"browserContextId":id}),
         )
         .await?;
+    closed.cancel();
     Ok(())
 }
 
