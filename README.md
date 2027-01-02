@@ -17,33 +17,21 @@
 
 <p align="center">
   <a href="#quick-start">Quick&nbsp;start</a> ·
-  <a href="#benchmarks">Benchmarks</a> ·
   <a href="#installation">Install</a> ·
   <a href="#examples">Examples</a> ·
+  <a href="#benchmarks">Benchmarks</a> ·
   <a href="#documentation">Docs</a> ·
   <a href="#test-results">Test&nbsp;results</a>
 </p>
 
-Stream HTTP responses, interact with web pages and inspect the requests
-they make. Use the HTTP client and browser independently or together, with
-isolated sessions, [bounded network capture](#network-capture) and
-[explicit cookie handoff](#cookie-handoff).
+## Why Umbrarum?
 
-## Benchmarks
-
-These are the best 30-second averages from a Linux loopback test. The
-server waited 25 ms per response. Each bar shows verified work per second
-on that chart's scale.
-
-<a href="https://github.com/melvinsarabia/Umbrarum/blob/main/docs/STRESS.md">
-  <picture>
-    <source media="(max-width: 560px)" srcset="https://raw.githubusercontent.com/melvinsarabia/Umbrarum/main/assets/throughput-narrow.png">
-    <img width="864" src="https://raw.githubusercontent.com/melvinsarabia/Umbrarum/main/assets/throughput.png" alt="Browser averaged 115.4 verified pages per second at 16 tabs. HTTP client averaged 2,463.8 verified requests per second at 64 workers.">
-  </picture>
-</a>
-
-The browser stalled in a separate one-minute run. The HTTP test used
-unencrypted HTTP/1.1. [See the workload, failures and limits](https://github.com/melvinsarabia/Umbrarum/blob/main/docs/STRESS.md).
+- [Send HTTP requests](#http-requests) without launching a browser. Stream
+  responses and reuse connections while keeping each session’s cookies separate.
+- [Automate Chrome or Obscura](#browser-automation). Fill forms, scroll and
+  [capture network responses](#network-capture) as the page updates.
+- [Combine HTTP and browser automation](#cookie-handoff). Run a JavaScript
+  step in a tab, then copy only the cookies that match your next HTTP request.
 
 ## Quick start
 
@@ -376,15 +364,20 @@ a switch to another engine.
 
 </details>
 
+## Benchmarks
+
+The [session benchmarks](https://github.com/melvinsarabia/Umbrarum/blob/main/docs/PERFORMANCE.md)
+measure throughput, CPU time and memory for HTTP, browser and hybrid workflows.
+You can [run them locally](https://github.com/melvinsarabia/Umbrarum/tree/main/benchmarks).
+The [stress test](https://github.com/melvinsarabia/Umbrarum/blob/main/docs/STRESS.md)
+compares clients at the same load and documents a stall in a longer browser run.
+
 ## Documentation
 
 | Guide | What you'll find |
 | --- | --- |
 | [Examples](https://github.com/melvinsarabia/Umbrarum/tree/main/examples) | Complete HTTP, browser and concurrent hybrid programs |
 | [Architecture](https://github.com/melvinsarabia/Umbrarum/blob/main/docs/ARCHITECTURE.md) | Connection pools, ownership, cancellation and resource limits |
-| [Concurrent load](https://github.com/melvinsarabia/Umbrarum/blob/main/docs/STRESS.md) | Verified page and request rates, latency and the browser follow-up |
-| [Session benchmarks](https://github.com/melvinsarabia/Umbrarum/blob/main/docs/PERFORMANCE.md) | Four-request workflows, CPU time and memory |
-| [Reproduce the benchmarks](https://github.com/melvinsarabia/Umbrarum/tree/main/benchmarks) | Workload definitions, commands and validation tools |
 | [Verification](https://github.com/melvinsarabia/Umbrarum/blob/main/docs/VERIFICATION.md) | Original 1.0.0 qualification on Windows and Linux |
 | [Testing guide](https://github.com/melvinsarabia/Umbrarum/blob/main/docs/ROADMAP.md) | Feature combinations, fixture setup and real-browser tests |
 

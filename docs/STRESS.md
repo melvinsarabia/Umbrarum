@@ -1,14 +1,50 @@
 # Concurrent tabs and HTTP requests
 
-The README shows the highest verified mean for each workload in a Linux
-loopback test. Each concurrency level ran once for 30 seconds in a fresh
-process. The machine had nine logical CPUs and 9.7 GiB of memory. The
-server waited 25 ms before each response.
+Each client ran once per concurrency level for 30 seconds in a fresh
+process. The Linux machine had nine logical CPUs and 9.7 GiB of memory.
+The server listened on loopback and waited 25 ms before each response.
 
 These measurements predate the current changes. The test report did not
 identify the source revision or include raw samples. The results describe
 one machine and one workload. They cannot establish a speedup between
 releases.
+
+## Comparing clients at the same load
+
+The charts compare all clients at 16 browser tabs and 64 HTTP workers.
+Umbrarum recorded its highest average rates at those settings. Other
+clients may peak at different loads. Each chart starts at zero and uses
+its own scale.
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 672px)" srcset="https://raw.githubusercontent.com/melvinsarabia/Umbrarum/main/assets/throughput-narrow.png">
+    <img width="816" src="https://raw.githubusercontent.com/melvinsarabia/Umbrarum/main/assets/throughput.png" alt="In 30 seconds, Umbrarum averaged 115.4 verified pages per second at 16 tabs and 2,463.8 verified requests per second at 64 workers. The tables below list all clients and failures.">
+  </picture>
+</p>
+
+| Browser client (16 tabs) | Pages per second | Engine | Failed attempts |
+| --- | ---: | --- | ---: |
+| Umbrarum | 115.4 | Chrome Headless Shell 145 | 0 of 3,478 |
+| DrissionPage | 111.7 | Chrome Headless Shell 145 | 0 of 3,368 |
+| Patchright | 55.2 | Chrome Headless Shell 145 | 2 of 1,673 |
+| Camoucat | 14.6 | Firefox 159 | 0 of 454 |
+
+In the separate [one-minute check](#what-happened-after-30-seconds),
+DrissionPage averaged 63.40 pages per second and Umbrarum averaged
+60.52. All three Chrome clients had at least one ten-second interval
+without a verified page. The short runs do not establish a sustained lead.
+
+| HTTP client (64 workers) | Requests per second | Failed attempts |
+| --- | ---: | ---: |
+| Umbrarum | 2,463.8 | 0 of 73,977 |
+| curl_cffi | 2,314.5 | 0 of 69,499 |
+| rnet | 2,238.8 | 0 of 67,229 |
+| SessionPage | 844.2 | 0 of 25,390 |
+
+These HTTP clients fetched the same 4 KiB response over unencrypted
+HTTP/1.1. This comparison measures the whole client on a local connection.
+It does not measure HTTPS or HTTP/2 performance.
 
 ## Browser
 
@@ -57,8 +93,8 @@ HTTP/2 and sustained HTTP throughput need separate measurements.
 
 ## How to read the results
 
-- Mean rates count work verified within the load window. Each chart uses
-  its own scale, with the highest mean at full width.
+- Mean rates count work verified within the load window. Only the mean
+  determines the bar length, with the highest mean at full width.
 - The slowest interval shows the lowest verified rate per second in a
   ten-second interval. Latency and failure counts include requests that
   finished after the cutoff. Dividing all attempts by the duration gives a
