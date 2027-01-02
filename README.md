@@ -5,7 +5,7 @@
 </h1>
 
 <p align="center">
-  <strong>Async HTTP requests and browser automation&nbsp;in&nbsp;Rust</strong><br>
+  <strong>Async HTTP and browser automation in&nbsp;Rust, unified through hybrid&nbsp;sessions.</strong><br>
   Native support for <a href="https://github.com/h4ckf0r0day/obscura">Obscura</a>
 </p>
 
@@ -26,12 +26,15 @@
 
 ## Why Umbrarum?
 
-- [Send HTTP requests](#http-requests) without launching a browser. Stream
-  responses and reuse connections while keeping each session’s cookies separate.
-- [Automate Chrome or Obscura](#browser-automation). Fill forms, scroll and
-  [capture network responses](#network-capture) as the page updates.
-- [Combine HTTP and browser automation](#cookie-handoff). Run a JavaScript
-  step in a tab, then copy only the cookies that match your next HTTP request.
+- **Hybrid sessions.** Start with HTTP, run JavaScript in a tab, then return
+  to HTTP in the same [`HybridSession`](#cookie-handoff). You decide when to
+  copy cookies and which URL they must match.
+- **HTTP and browser automation.** The [lightweight HTTP client](#http-requests)
+  streams responses and reuses connections without a browser. Use
+  [Chrome or Obscura](#browser-automation) to fill forms and
+  [capture network traffic](#network-capture), with screenshot support in Chrome.
+- **Native async Rust.** Run isolated sessions concurrently with Tokio.
+  [Enable HTTP, browser automation or both](#installation) at build time.
 
 ## Quick start
 
